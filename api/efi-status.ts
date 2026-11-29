@@ -181,15 +181,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                     console.warn('⚠️ [API Efi Status] RPC indisponível, usando recovery direto:', confirmErr.message);
                 }
 
-                // 2. Verificar se números foram gravados — se não, recriar (reservation expirou)
+                // 2. Verificar se TODOS os números esperados foram gravados — se faltar algum, recriar
+                const { data: txMeta } = await supabase
+                    .from('efi_transactions')
+                    .select('numbers_json')
+                    .eq('txid', txid)
+                    .maybeSingle();
+
+                let expectedCount = 0;
+                try {
+                    const parsed = txMeta?.numbers_json ? JSON.parse(txMeta.numbers_json) : [];
+                    if (Array.isArray(parsed)) expectedCount = parsed.length;
+                } catch { /* ignore */ }
+
                 const { count: paidCount } = await supabase
                     .from('reservations')
                     .select('id', { count: 'exact', head: true })
                     .eq('efi_txid', txid)
                     .eq('status', 'paid');
 
-                if ((paidCount || 0) === 0) {
-                    console.warn(`⚠️ [API Efi Status] txid ${txid} CONCLUIDA mas sem reservas pagas. Executando recovery...`);
+                if ((paidCount || 0) === 0 || (expectedCount > 0 && (paidCount || 0) < expectedCount)) {
+                    console.warn(`⚠️ [API Efi Status] txid ${txid} CONCLUIDA com ${paidCount || 0}/${expectedCount} reservas pagas. Executando recovery...`);
                     const recovered = await recoverLostReservations(supabase, txid, paidAt);
                     console.log(`🔧 [API Efi Status] Recovery concluído para ${txid}: ${recovered} números gravados.`);
                 } else {

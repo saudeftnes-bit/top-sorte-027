@@ -49,21 +49,44 @@ async function confirmEfiPayment(
         console.log(`✅ [Webhook Efi] RPC confirm_efi_payment para ${txid}:`, rpcData);
 
         if (confirmed > 0 || alreadyPaid > 0) {
-            return confirmed;
+            // Verificar se TODOS os números esperados estão pagos antes de retornar
+            const { data: txMeta } = await supabase
+                .from('efi_transactions')
+                .select('numbers_json')
+                .eq('txid', txid)
+                .maybeSingle();
+
+            let expectedCount = 0;
+            try {
+                const parsed = txMeta?.numbers_json ? JSON.parse(txMeta.numbers_json) : [];
+                if (Array.isArray(parsed)) expectedCount = parsed.length;
+            } catch { /* ignore */ }
+
+            const { count: paidCheck } = await supabase
+                .from('reservations')
+                .select('id', { count: 'exact', head: true })
+                .eq('efi_txid', txid)
+                .eq('status', 'paid');
+
+            if (expectedCount === 0 || (paidCheck || 0) >= expectedCount) {
+                return confirmed || (paidCheck || 0);
+            }
+
+            console.warn(`⚠️ [Webhook Efi] Apenas ${paidCheck}/${expectedCount} números gravados para ${txid}. Executando recovery JS...`);
+        } else {
+            // Se a RPC retornou updated: 0 e alreadyPaid: 0, verificar se há reservas pagas no banco
+            const { count: paidCheck } = await supabase
+                .from('reservations')
+                .select('id', { count: 'exact', head: true })
+                .eq('efi_txid', txid)
+                .eq('status', 'paid');
+
+            if ((paidCheck || 0) > 0) {
+                return paidCheck || 0;
+            }
+
+            console.warn(`⚠️ [Webhook Efi] RPC retornou 0 atualizações e nenhuma reserva paga encontrada para ${txid}. Executando recovery JS...`);
         }
-
-        // Se a RPC retornou updated: 0 e alreadyPaid: 0, verificar se há reservas pagas no banco
-        const { count: paidCheck } = await supabase
-            .from('reservations')
-            .select('id', { count: 'exact', head: true })
-            .eq('efi_txid', txid)
-            .eq('status', 'paid');
-
-        if ((paidCheck || 0) > 0) {
-            return paidCheck || 0;
-        }
-
-        console.warn(`⚠️ [Webhook Efi] RPC retornou 0 atualizações e nenhuma reserva paga encontrada para ${txid}. Executando recovery JS...`);
     }
 
     if (rpcError) {
@@ -264,19 +287,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                     .maybeSingle();
 
                 if (existingTx?.status === 'CONCLUIDA') {
+                    let expectedCount = 0;
+                    try {
+                        const parsed = existingTx.numbers_json ? JSON.parse(existingTx.numbers_json) : [];
+                        if (Array.isArray(parsed)) expectedCount = parsed.length;
+                    } catch { /* ignore */ }
+
                     const { count: paidCount } = await supabase
                         .from('reservations')
                         .select('id', { count: 'exact', head: true })
                         .eq('efi_txid', txid)
                         .eq('status', 'paid');
 
-                    if ((paidCount || 0) > 0) {
-                        console.log(`⏭️ [Webhook Efi] txid ${txid} já confirmado (${paidCount} reservas pagas). Ignorando notificação repetida.`);
+                    if ((expectedCount > 0 && (paidCount || 0) >= expectedCount) || (expectedCount === 0 && (paidCount || 0) > 0)) {
+                        console.log(`⏭️ [Webhook Efi] txid ${txid} já confirmado (${paidCount}/${expectedCount || paidCount} reservas pagas). Ignorando notificação repetida.`);
                         continue;
                     }
 
-                    // CONCLUIDA mas sem reservas pagas — pagamento perdido! Recriar agora.
-                    console.warn(`⚠️ [Webhook Efi] txid ${txid} está CONCLUIDA mas sem reservas pagas. Recriando reservas a partir de efi_transactions...`);
+                    // CONCLUIDA mas faltando reservas pagas — pagamento perdido/parcial! Recriar agora.
+                    console.warn(`⚠️ [Webhook Efi] txid ${txid} está CONCLUIDA com ${paidCount || 0}/${expectedCount} reservas pagas. Recriando reservas a partir de efi_transactions...`);
                     if (existingTx.numbers_json && existingTx.raffle_id) {
                         const confirmed = await confirmEfiPayment(supabase, txid, new Date().toISOString());
                         console.log(`🔧 [Webhook Efi] Reservas recriadas para txid ${txid}: ${confirmed}`);
