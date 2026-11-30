@@ -109,108 +109,6 @@ const Home: React.FC<HomeProps> = ({ onStart, onSelectRaffle, featuredRaffle, ra
   }, [winnersPhotos.length]);
 
   return (
-    <>
-      {/* ============================================================ */}
-      {/* BANNER MESCLADO #10 (Story / Reels Integrado) — Rifa ATIVA   */}
-      {/* ============================================================ */}
-      {featuredRaffle && featuredRaffle.status === 'active' && (
-        <div className="w-full max-w-2xl mx-auto px-2 sm:px-4 min-h-[calc(100dvh-3.5rem)] sm:min-h-[calc(100dvh-4rem)] flex flex-col justify-center py-2">
-          <div
-            onClick={onStart}
-            className="relative rounded-[2rem] overflow-hidden bg-gradient-to-br from-[#004B8D] via-[#1E1B4B] to-black shadow-[0_20px_50px_rgba(0,0,0,0.6)] border border-white/10 flex flex-col justify-between min-h-[80dvh] sm:min-h-[76dvh] cursor-pointer group"
-          >
-            {/* Imagem principal centralizada sem cortes */}
-            <div className="absolute inset-0 flex items-center justify-center p-2 pb-40 pt-14">
-              <img
-                src={featuredRaffle.main_image_url || "https://images.unsplash.com/photo-1558981403-c5f91cbba527?q=80&w=2070&auto=format&fit=crop"}
-                alt={featuredRaffle.title || "Prêmio do Sorteio"}
-                className="w-full h-full object-contain block rounded-2xl transition-transform duration-700 ease-out group-hover:scale-[1.02]"
-              />
-            </div>
-
-            {/* Degradês sutis no topo e na base para leitura perfeita */}
-            <div className="absolute inset-x-0 top-0 h-20 bg-gradient-to-b from-black/75 via-black/30 to-transparent pointer-events-none" />
-            <div className="absolute inset-x-0 bottom-0 h-60 bg-gradient-to-t from-black via-black/90 to-transparent pointer-events-none" />
-
-            {/* Topo Story: Avatar Top Sorte 027 + LIVE */}
-            <div className="relative z-10 flex items-center justify-between p-4">
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-full p-0.5 bg-gradient-to-tr from-[#00E676] to-pink-500 shadow-md flex-shrink-0">
-                  <img
-                    src="/logo.png"
-                    alt="Top Sorte 027"
-                    className="w-full h-full rounded-full object-cover bg-slate-950"
-                  />
-                </div>
-                <div className="flex flex-col">
-                  <span className="text-white text-xs font-black leading-tight drop-shadow">Top Sorte 027</span>
-                  {featuredRaffle.code && (
-                    <span className="text-[10px] text-white/75 font-bold leading-tight">Edição #{featuredRaffle.code}</span>
-                  )}
-                </div>
-              </div>
-
-              <div className="flex items-center gap-1.5 bg-black/70 backdrop-blur-sm px-2.5 py-1 rounded-full border border-red-500/40 shadow">
-                <span className="w-2 h-2 rounded-full bg-red-500 shadow-[0_0_6px_rgba(239,68,68,0.9)] animate-pulse" />
-                <span className="text-white text-[10px] font-black uppercase tracking-widest">LIVE</span>
-              </div>
-            </div>
-
-            {/* Rodapé Story: Título, Descrição, Pílula de preço + Botão Participar Agora */}
-            <div className="relative z-10 p-4 space-y-3 text-center">
-              {(featuredRaffle.title || featuredRaffle.description) && (
-                <div className="space-y-1 text-center">
-                  {featuredRaffle.title && (
-                    <h2 className="text-base sm:text-xl font-black text-white leading-tight drop-shadow-md">
-                      {featuredRaffle.title}
-                    </h2>
-                  )}
-                  {featuredRaffle.description && (
-                    <p className="text-xs sm:text-sm text-white/85 font-medium leading-snug whitespace-pre-line line-clamp-3 drop-shadow">
-                      {featuredRaffle.description}
-                    </p>
-                  )}
-                </div>
-              )}
-
-              {featuredRaffle.raffle_type === 'brinde' ? (
-                <div className="inline-flex items-center justify-center gap-2 bg-emerald-950/80 backdrop-blur-md border border-emerald-400/30 px-5 py-2 rounded-full text-sm sm:text-base text-emerald-300 font-black uppercase tracking-wider mx-auto">
-                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
-                  <span>100% Grátis</span>
-                </div>
-              ) : (
-                <div className="inline-flex items-center justify-center gap-2 bg-black/65 backdrop-blur-md border border-white/15 px-5 py-2 rounded-full text-sm sm:text-base text-white font-bold mx-auto">
-                  <span>💸 Cota:</span>
-                  <strong className="text-[#00E676] text-lg sm:text-xl font-black">
-                    R$ {featuredRaffle.price_per_number?.toFixed(2).replace('.', ',') || '13,00'}
-                  </strong>
-                </div>
-              )}
-
-              <div className="relative">
-                <div className="absolute inset-0 bg-[#00E676] rounded-2xl animate-ping opacity-20" />
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onStart();
-                  }}
-                  className="w-full relative font-black py-4 sm:py-5 rounded-2xl flex items-center justify-center gap-2 text-base uppercase tracking-wider transition-all active:scale-95 border-b-4 overflow-hidden bg-gradient-to-r from-[#00E676] via-emerald-400 to-[#00C853] text-[#001D4A] border-[#008c3a] shadow-[0_8px_25px_rgba(0,230,118,0.4)] hover:translate-y-px"
-                >
-                  <span className="relative z-10 flex items-center gap-2">
-                    {featuredRaffle.raffle_type === 'brinde' ? (
-                      <><span>🎁</span><span>PARTICIPAR DO BRINDE GRÁTIS</span></>
-                    ) : (
-                      <><span>🚀</span><span>PARTICIPAR AGORA!</span></>
-                    )}
-                  </span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
     <div className="flex flex-col gap-8 p-4 max-w-2xl mx-auto">
       {/* Featured Raffle Card or Maintenance State */}
       {maintenanceState?.isMaintenance ? (
@@ -242,15 +140,17 @@ const Home: React.FC<HomeProps> = ({ onStart, onSelectRaffle, featuredRaffle, ra
             </button>
           </div>
         </section>
-      ) : featuredRaffle && featuredRaffle.status !== 'active' ? (
+      ) : featuredRaffle ? (
         <section className="relative overflow-hidden bg-black rounded-[2rem] shadow-[0_15px_40px_-10px_rgba(0,0,0,0.9)] border border-white/10 mt-4 flex flex-col">
-          {/* ── FOTO EM DESTAQUE — oculta quando ativa (banner aparece acima) ── */}
-          {featuredRaffle.status !== 'active' && (
-          <div className="relative w-full overflow-hidden group">
+          {/* ── FOTO EM DESTAQUE — ocupa todo o container igual ao status finalizada ── */}
+          <div
+            onClick={featuredRaffle.status === 'active' ? onStart : undefined}
+            className={`relative w-full overflow-hidden group ${featuredRaffle.status === 'active' ? 'cursor-pointer' : ''}`}
+          >
             <img
               src={featuredRaffle.main_image_url || "https://images.unsplash.com/photo-1558981403-c5f91cbba527?q=80&w=2070&auto=format&fit=crop"}
-              alt="Prêmio do Sorteio"
-              className="w-full h-auto max-h-[75vh] object-contain block transition-transform duration-700 ease-out group-hover:scale-105"
+              alt={featuredRaffle.title || "Prêmio do Sorteio"}
+              className="w-full h-auto block transition-transform duration-700 ease-out group-hover:scale-105"
             />
 
             {/* Badge status — top-left sobreposto na foto */}
@@ -271,7 +171,6 @@ const Home: React.FC<HomeProps> = ({ onStart, onSelectRaffle, featuredRaffle, ra
               </div>
             )}
           </div>
-          )}
 
           {/* ── PAINEL INFERIOR PRETO (apenas valor + botão) ── */}
           <div className="bg-black px-4 pt-3 pb-5 space-y-3">
@@ -612,7 +511,6 @@ const Home: React.FC<HomeProps> = ({ onStart, onSelectRaffle, featuredRaffle, ra
       </section>
 
     </div>
-    </>
   );
 };
 
