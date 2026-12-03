@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import ConfirmModal from '../ConfirmModal';
-import { getReservationsByRaffle, updateReservationStatus, getRaffleById, deleteReservations } from '../../lib/supabase-admin';
+import { getReservationsByRaffle, updateReservationStatus, getRaffleById, deleteReservations, reconcileRaffleEfiPayments, getPaymentConflicts } from '../../lib/supabase-admin';
 import { subscribeToReservations } from '../../lib/supabase-admin';
 import type { Reservation, Raffle } from '../../types/database';
 
@@ -29,6 +29,8 @@ const PaymentManager: React.FC<PaymentManagerProps> = ({ raffleId, raffle: initi
     const [successMessage, setSuccessMessage] = useState('');
     const [showErrorModal, setShowErrorModal] = useState(false);
     const [errorMessage, setErrorMessage] = useState('');
+    const [isReconciling, setIsReconciling] = useState(false);
+    const [conflicts, setConflicts] = useState<any[]>([]);
 
     useEffect(() => {
         loadData();
@@ -45,13 +47,34 @@ const PaymentManager: React.FC<PaymentManagerProps> = ({ raffleId, raffle: initi
     }, [raffleId]);
 
     const loadData = async () => {
-        const [reservationsData, raffleData] = await Promise.all([
+        const [reservationsData, raffleData, conflictsData] = await Promise.all([
             getReservationsByRaffle(raffleId),
-            initialRaffle ? Promise.resolve(initialRaffle) : getRaffleById(raffleId)
+            initialRaffle ? Promise.resolve(initialRaffle) : getRaffleById(raffleId),
+            getPaymentConflicts(raffleId)
         ]);
         setReservations(reservationsData);
         if (raffleData) setActiveRaffle(raffleData);
+        setConflicts((conflictsData || []).filter((c: any) => !c.resolved));
         setIsLoading(false);
+    };
+
+    const handleReconcileEfi = async () => {
+        setIsReconciling(true);
+        const result = await reconcileRaffleEfiPayments(raffleId);
+        setIsReconciling(false);
+
+        if (!result.ok) {
+            setErrorMessage(result.error || 'Erro ao reconciliar pagamentos na Efí.');
+            setShowErrorModal(true);
+            return;
+        }
+
+        await loadData();
+        onDataChanged?.();
+        setSuccessMessage(
+            `Reconciliação com a Efí concluída!\n\n✅ Confirmados agora: ${result.confirmedCount || 0}\n🔧 Recuperados: ${result.recoveredCount || 0}\n🚨 Conflitos detectados: ${result.conflictsCount || 0}`
+        );
+        setShowSuccessModal(true);
     };
 
     const handleConfirmPayment = async (ids: string[]) => {
@@ -259,13 +282,38 @@ const PaymentManager: React.FC<PaymentManagerProps> = ({ raffleId, raffle: initi
                         {activeRaffle?.title ? `Sorteio: ${activeRaffle.title}` : 'Acompanhamento detalhado das transações'}
                     </p>
                 </div>
-                <button
-                    onClick={onBack}
-                    className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-5 py-2.5 rounded-xl font-bold transition-colors text-sm shadow-sm"
-                >
-                    ← Voltar ao Painel
-                </button>
+                <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                        onClick={handleReconcileEfi}
+                        disabled={isReconciling}
+                        className="bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white px-4 py-2.5 rounded-xl font-bold transition-colors text-sm shadow-sm flex items-center gap-1.5"
+                    >
+                        <span>{isReconciling ? '⏳' : '🔄'}</span>
+                        <span>{isReconciling ? 'Consultando Efí...' : 'Reconciliar PIX Efí'}</span>
+                    </button>
+                    <button
+                        onClick={onBack}
+                        className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-5 py-2.5 rounded-xl font-bold transition-colors text-sm shadow-sm"
+                    >
+                        ← Voltar ao Painel
+                    </button>
+                </div>
             </div>
+
+            {conflicts.length > 0 && (
+                <div className="bg-red-50 border-2 border-red-300 rounded-2xl p-4 space-y-2">
+                    <p className="text-sm font-black text-red-800">
+                        🚨 {conflicts.length} conflito(s) de pagamento registrado(s) neste sorteio
+                    </p>
+                    <div className="space-y-1">
+                        {conflicts.map((c: any) => (
+                            <p key={c.id} className="text-xs text-red-700 font-medium">
+                                • Cota <strong>#{c.number}</strong>: pago por <strong>{c.existing_buyer_name}</strong> ({c.existing_txid}) e também recebido de <strong>{c.conflicting_buyer_name}</strong> ({c.conflicting_txid})
+                            </p>
+                        ))}
+                    </div>
+                </div>
+            )}
 
             {/* Quick Metrics Cards */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

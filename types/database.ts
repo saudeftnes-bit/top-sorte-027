@@ -12,6 +12,8 @@ export interface Raffle {
     selection_mode?: 'loteria' | 'jogo_bicho';
     selection_timeout?: number;
     payment_timeout?: number;
+    raffle_type?: string;
+    max_numbers_per_participant?: number;
     status: 'active' | 'finished' | 'scheduled' | 'paused';
     draw_date?: string;
     created_at: string;

@@ -5,6 +5,9 @@ interface EfiPaymentStatus {
     status: string;
     isPaid: boolean;
     isExpired: boolean;
+    isConflict: boolean;
+    conflicts?: string[];
+    conflictMessage?: string;
     value: number;
 }
 
@@ -16,7 +19,8 @@ interface UseEfiPaymentResult {
 }
 
 /**
- * Hook para monitorar status de pagamento Efi via polling
+ * Hook para monitorar status de pagamento Efi via polling.
+ * Só marca isPaid=true quando o backend confirma que 100% das cotas foram gravadas no banco.
  */
 export function useEfiPayment(txid: string | null, enabled: boolean = true): UseEfiPaymentResult {
     const [status, setStatus] = useState<EfiPaymentStatus | null>(null);
@@ -24,6 +28,18 @@ export function useEfiPayment(txid: string | null, enabled: boolean = true): Use
     const [error, setError] = useState<string | null>(null);
     const intervalRef = useRef<NodeJS.Timeout | null>(null);
     const [pollingEnabled, setPollingEnabled] = useState(enabled);
+
+    useEffect(() => {
+        setPollingEnabled(enabled);
+    }, [enabled, txid]);
+
+    const stopPolling = () => {
+        setPollingEnabled(false);
+        if (intervalRef.current) {
+            clearInterval(intervalRef.current);
+            intervalRef.current = null;
+        }
+    };
 
     useEffect(() => {
         if (!txid || !pollingEnabled) {
@@ -36,28 +52,30 @@ export function useEfiPayment(txid: string | null, enabled: boolean = true): Use
                 setError(null);
 
                 const response = await fetch(`/api/efi-status?txid=${encodeURIComponent(txid)}`);
+                const data = await response.json().catch(() => null);
 
                 if (!response.ok) {
-                    throw new Error('Erro ao consultar status');
+                    throw new Error(data?.error || 'Erro ao consultar status');
                 }
 
-                const data = await response.json();
-
-                const isPaid = data.status === 'CONCLUIDA';
-                const isExpired = data.status === 'REMOVIDA_PELO_USUARIO_RECEBEDOR' ||
-                    data.status === 'REMOVIDA_PELO_PSP';
+                const isConflict = data?.status === 'CONFLICT' || data?.conflict === true;
+                const isPaid = !isConflict && data?.status === 'CONCLUIDA' && data?.success !== false;
+                const isExpired =
+                    data?.status === 'REMOVIDA_PELO_USUARIO_RECEBEDOR' ||
+                    data?.status === 'REMOVIDA_PELO_PSP';
 
                 setStatus({
                     txid: data.txid,
                     status: data.status,
                     isPaid,
                     isExpired,
-                    value: data.value,
+                    isConflict,
+                    conflicts: data.conflicts,
+                    conflictMessage: data.message,
+                    value: data.value || 0,
                 });
 
-                // Parar polling se pago ou expirado
-                if (isPaid || isExpired) {
-                    console.log(`✅ [useEfiPayment] Status final: ${data.status}. Parando polling.`);
+                if (isPaid || isExpired || isConflict) {
                     stopPolling();
                 }
 
@@ -69,10 +87,7 @@ export function useEfiPayment(txid: string | null, enabled: boolean = true): Use
             }
         };
 
-        // Verificar imediatamente
         checkStatus();
-
-        // Polling a cada 3 segundos
         intervalRef.current = setInterval(checkStatus, 3000);
 
         return () => {
@@ -81,14 +96,6 @@ export function useEfiPayment(txid: string | null, enabled: boolean = true): Use
             }
         };
     }, [txid, pollingEnabled]);
-
-    const stopPolling = () => {
-        setPollingEnabled(false);
-        if (intervalRef.current) {
-            clearInterval(intervalRef.current);
-            intervalRef.current = null;
-        }
-    };
 
     return {
         status,

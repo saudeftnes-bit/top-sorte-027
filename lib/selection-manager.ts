@@ -1,16 +1,11 @@
 import { supabase } from './supabase';
-import type { Reservation } from '../types/database';
 
 /**
  * Gerencia seleções temporárias de números (antes de confirmar compra)
- * Cria reservas com status 'pending' que aparecem como AMARELO para outros usuários
- *
- * CORREÇÃO DEFINITIVA (20/09/2026):
- * Todas as operações agora usam RPC atômica no banco (SELECT FOR UPDATE).
- * Não há mais SELECT + UPSERT separados — eliminando o race condition.
+ * Cria reservas com status 'pending' que aparecem como AMARELO para outros usuários.
+ * Todas as mutações passam por RPCs atômicas SECURITY DEFINER no banco.
  */
 
-// Gerar ID de sessão único para identificar este usuário
 export function getOrCreateSessionId(): string {
     let sessionId = sessionStorage.getItem('raffle_session_id');
 
@@ -24,10 +19,7 @@ export function getOrCreateSessionId(): string {
 
 /**
  * Cria uma reserva temporária quando usuário seleciona um número.
- * Status: 'pending' → Aparece AMARELO para outros.
- *
- * USA RPC ATÔMICA: reserve_number_atomic() com SELECT FOR UPDATE no banco.
- * Elimina o race condition do SELECT+UPSERT separados anterior.
+ * Usa RPC atômica reserve_number_atomic() com SELECT FOR UPDATE SKIP LOCKED.
  */
 export async function createTemporarySelection(
     raffleId: string,
@@ -36,13 +28,11 @@ export async function createTemporarySelection(
     timeoutMinutes: number = 3
 ): Promise<{ success: boolean; reason?: string; message?: string }> {
     try {
-        console.log(`➕ [Selection] Reservando número ${number} atomicamente para sessão ${sessionId}`);
-
         const { data, error } = await supabase.rpc('reserve_number_atomic', {
             p_raffle_id: raffleId,
             p_number: number,
             p_session_id: sessionId,
-            p_expires_minutes: timeoutMinutes
+            p_expires_minutes: timeoutMinutes,
         });
 
         if (error) {
@@ -50,14 +40,7 @@ export async function createTemporarySelection(
             return { success: false, reason: 'error', message: error.message };
         }
 
-        const result = data as { success: boolean; reason: string; message: string };
-        if (!result.success) {
-            console.warn(`🔒 [Selection] Número ${number} bloqueado: ${result.reason} — ${result.message}`);
-        } else {
-            console.log(`✅ [Selection] Número ${number} reservado atomicamente.`);
-        }
-
-        return result;
+        return data as { success: boolean; reason: string; message: string };
     } catch (error) {
         console.error('❌ [Selection] Exceção:', error);
         return { success: false, reason: 'error', message: 'Erro inesperado ao reservar número.' };
@@ -65,7 +48,7 @@ export async function createTemporarySelection(
 }
 
 /**
- * Remove uma reserva temporária quando usuário desseleciona um número
+ * Remove uma seleção temporária sem PIX quando usuário desseleciona um número.
  */
 export async function removeTemporarySelection(
     raffleId: string,
@@ -73,24 +56,17 @@ export async function removeTemporarySelection(
     sessionId: string
 ): Promise<boolean> {
     try {
-        console.log(`🗑️ [Delete] Tentando remover número ${number} para sessão ${sessionId}`);
-
-        const { data, error } = await supabase
-            .from('reservations')
-            .delete()
-            .eq('raffle_id', raffleId)
-            .eq('number', number)
-            .eq('buyer_name', sessionId)
-            .eq('status', 'pending')
-            .is('efi_txid', null)  // Só remove seleções sem PIX gerado
-            .select();
+        const { error } = await supabase.rpc('release_session_number', {
+            p_raffle_id: raffleId,
+            p_number: number,
+            p_session_id: sessionId,
+        });
 
         if (error) {
-            console.error('❌ [Delete] Erro ao remover:', error);
+            console.error('❌ [Delete] Erro na RPC release_session_number:', error);
             return false;
         }
 
-        console.log(`✅ [Delete] Removido com sucesso. Linhas deletadas: ${data?.length || 0}`);
         return true;
     } catch (error) {
         console.error('❌ [Delete] Exceção ao remover:', error);
@@ -99,69 +75,26 @@ export async function removeTemporarySelection(
 }
 
 /**
- * Remove TODAS as seleções temporárias desta sessão (sem PIX gerado)
- * Usado ao cancelar checkout ou sair da página
+ * Remove TODAS as seleções temporárias desta sessão sem PIX gerado.
  */
 export async function cleanupSessionSelections(
     raffleId: string,
     sessionId: string
 ): Promise<boolean> {
     try {
-        const { error } = await supabase
-            .from('reservations')
-            .delete()
-            .eq('raffle_id', raffleId)
-            .eq('buyer_name', sessionId)
-            .eq('status', 'pending')
-            .is('efi_txid', null);  // Só remove seleções sem PIX gerado
+        const { error } = await supabase.rpc('release_session_selections', {
+            p_raffle_id: raffleId,
+            p_session_id: sessionId,
+        });
 
         if (error) {
-            console.error('Error cleaning up session selections:', error);
+            console.error('❌ [Cleanup] Erro na RPC release_session_selections:', error);
             return false;
         }
 
-        console.log(`🧹 [Cleanup] Todas as seleções temporárias sem PIX removidas para sessão ${sessionId}`);
         return true;
     } catch (error) {
-        console.error('Error in cleanupSessionSelections:', error);
-        return false;
-    }
-}
-
-/**
- * Converte seleções temporárias em reservas confirmadas (status: paid)
- * Usado quando usuário confirma o checkout
- */
-export async function confirmSelections(
-    raffleId: string,
-    sessionId: string,
-    buyerName: string,
-    buyerEmail: string,
-    buyerPhone: string
-): Promise<boolean> {
-    try {
-        const { error } = await supabase
-            .from('reservations')
-            .update({
-                buyer_name: buyerName,
-                buyer_email: buyerEmail,
-                buyer_phone: buyerPhone,
-                status: 'pending',
-                updated_at: new Date().toISOString()
-            })
-            .eq('raffle_id', raffleId)
-            .eq('buyer_name', sessionId)
-            .eq('status', 'pending');
-
-        if (error) {
-            console.error('Error confirming selections:', error);
-            return false;
-        }
-
-        console.log(`🎉 [Confirm] Seleções confirmadas para ${buyerName}`);
-        return true;
-    } catch (error) {
-        console.error('Error in confirmSelections:', error);
+        console.error('❌ [Cleanup] Exceção em cleanupSessionSelections:', error);
         return false;
     }
 }

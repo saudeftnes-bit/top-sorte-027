@@ -80,7 +80,7 @@ const ConfirmModal: React.FC<ConfirmModalProps> = ({
                         <span className="text-4xl">{iconByVariant[variant]}</span>
                     </div>
                     <h2 className="text-2xl font-black text-slate-900 mb-2">{title}</h2>
-                    <p className="text-slate-600 font-medium leading-relaxed">{message}</p>
+                    <p className="text-slate-600 font-medium leading-relaxed whitespace-pre-line">{message}</p>
                 </div>
 
                 {children}

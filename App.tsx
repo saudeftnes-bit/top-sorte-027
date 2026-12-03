@@ -7,7 +7,8 @@ import FAQChatbot from './components/FAQChatbot';
 import { HistoricalRaffleView } from './components/HistoricalRaffleView';
 import AdminPanel from './components/admin/AdminPanel';
 import InstagramVideos from './components/InstagramVideos';
-import { getActiveRaffle, getReservationsByRaffle, subscribeToReservations, getPublicRaffles, checkMaintenanceMode, updateRaffle } from './lib/supabase-admin';
+import { getActiveRaffle, getReservationsByRaffle, subscribeToReservations, getPublicRaffles, checkMaintenanceMode } from './lib/supabase-admin';
+import { supabase } from './lib/supabase';
 import { getOrCreateSessionId, cleanupSessionSelections, createTemporarySelection, removeTemporarySelection } from './lib/selection-manager';
 import { cleanupExpiredReservations } from './lib/cleanup';
 import { useDarkMode } from './contexts/DarkModeContext';
@@ -341,8 +342,8 @@ const App: React.FC = () => {
           const isTrulyFullyPaid = totalReq > 0 && paid >= totalReq && paidOfficialNumbers.size === officialGridNumbers.size;
 
           if (isTrulyFullyPaid) {
-            console.log(`🏆 [Auto-Finish] Todas as ${paid}/${totalReq} cotas oficiais pagas! Movendo "${activeOne.title}" para finalizadas...`);
-            await updateRaffle(activeOne.id, { status: 'finished' });
+            console.log(`🏆 [Auto-Finish] Todas as ${paid}/${totalReq} cotas oficiais pagas! Finalizando "${activeOne.title}" no servidor...`);
+            await supabase.rpc('auto_finish_raffle_if_complete', { p_raffle_id: activeOne.id });
             const freshRaffles = await getPublicRaffles();
             setPublicRaffles(freshRaffles);
             const nextActive = freshRaffles.find(r => r.status === 'active') || null;

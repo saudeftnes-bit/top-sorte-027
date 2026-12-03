@@ -68,11 +68,11 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPri
   const timer = useReservationTimer(expiresAt);
   const successFired = useRef(false);
 
-  const isPaid = isPaymentConfirmed || efiStatus?.isPaid;
+  const isPaid = isPaymentConfirmed || Boolean(efiStatus?.isPaid && !efiStatus?.isConflict);
 
   // Monitorar confirmação via banco de dados (Global State)
   useEffect(() => {
-    if (step === 'payment' && reservations && selectedNumbers.length > 0 && formData.name) {
+    if (step === 'payment' && !efiStatus?.isConflict && reservations && selectedNumbers.length > 0 && formData.name) {
       const buyerNameNormalized = formData.name.trim().toLowerCase();
       const allPaidForBuyer = selectedNumbers.every((num) => {
         const res = reservations[num];
@@ -87,7 +87,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPri
         handleSuccess();
       }
     }
-  }, [reservations, selectedNumbers, step, formData.name]);
+  }, [reservations, selectedNumbers, step, formData.name, efiStatus?.isConflict]);
 
   // States para modal personalizado
   const [showModal, setShowModal] = useState(false);
@@ -141,15 +141,15 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPri
 
   // Handle payment confirmation via Efi
   useEffect(() => {
-    if (efiStatus?.isPaid) {
+    if (efiStatus?.isPaid && !efiStatus?.isConflict) {
       console.log('✅ [Checkout] Pagamento confirmado via Efi!');
       handleSuccess();
     }
-  }, [efiStatus?.isPaid]);
+  }, [efiStatus?.isPaid, efiStatus?.isConflict]);
 
   // Handle expiration
   useEffect(() => {
-    if (timer.isExpired && step === 'payment') {
+    if (timer.isExpired && step === 'payment' && !isPaid && !efiStatus?.isConflict) {
       const handleExpiration = async () => {
         if (raffleId) {
           await cleanupSessionSelections(raffleId, sessionId.current);
@@ -235,8 +235,8 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPri
         } catch (e) {
           throw new Error("Erro de conexão com a API. (Lembre-se: 'npm run dev' não processa a pasta /api, você precisa usar a Vercel ou testar em produção).");
         }
-        // Tratar erro 409: números já tomados por outro comprador com PIX ativo
-        if (response.status === 409 || errorData?.code === 'NUMBERS_TAKEN') {
+        // Tratar erro 409: números já tomados por outro comprador ou PIX ativo existente
+        if (response.status === 409 || errorData?.code === 'NUMBERS_TAKEN' || errorData?.code === 'ACTIVE_PIX_EXISTS') {
           throw new Error(`⚠️ ${errorData?.error || 'Números indisponíveis'}. Por favor, volte e selecione outros números.`);
         }
         const detailMsg = errorData?.message || errorData?.details || '';
@@ -265,6 +265,19 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPri
       // Atualizar local state como PENDING
       onSetPending(formData.name, selectedNumbers);
 
+      const enterPaymentStep = () => {
+        setShowModal(false);
+        setStep('payment');
+
+        // Rolar modal para o topo
+        setTimeout(() => {
+          const modal = document.querySelector('.checkout-modal');
+          if (modal) {
+            modal.scrollTop = 0;
+          }
+        }, 100);
+      };
+
       // Mostrar modal de confirmação
       setModalConfig({
         title: 'Números Confirmados',
@@ -272,19 +285,8 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPri
         variant: 'info',
         confirmLabel: 'OK',
         cancelLabel: undefined,
-        onConfirm: () => {
-          setShowModal(false);
-          setStep('payment');
-
-          // Rolar modal para o topo
-          setTimeout(() => {
-            const modal = document.querySelector('.checkout-modal');
-            if (modal) {
-              modal.scrollTop = 0;
-            }
-          }, 100);
-        },
-        onCancel: undefined,
+        onConfirm: enterPaymentStep,
+        onCancel: enterPaymentStep,
       });
       setShowModal(true);
 
@@ -406,7 +408,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPri
           ) : (
             <div className="space-y-8 animate-in fade-in slide-in-from-right-10 duration-500">
               {/* Timer de Expiração */}
-              {expiresAt && !timer.isExpired && (
+              {expiresAt && !timer.isExpired && !efiStatus?.isConflict && (
                 <div className={`text-center p-6 rounded-[2rem] border-2 ${timer.minutes < 5 ? 'bg-red-50 border-red-300' : 'bg-orange-50 border-orange-300'
                   }`}>
                   <p className={`font-black text-2xl mb-2 ${timer.minutes < 5 ? 'text-red-700' : 'text-orange-700'
@@ -420,8 +422,21 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPri
                 </div>
               )}
 
+              {/* Conflito explícito (nunca exibir falso comprovante) */}
+              {efiStatus?.isConflict && (
+                <div className="text-center p-6 rounded-[2rem] border-2 bg-red-50 border-red-300 space-y-2">
+                  <p className="font-black text-lg text-red-700">⚠️ Conflito de Pagamento Detectado</p>
+                  <p className="text-xs font-medium text-red-600">
+                    {efiStatus.conflictMessage || 'Uma ou mais cotas já haviam sido confirmadas para outro comprador. Entre em contato com o suporte com seu comprovante.'}
+                  </p>
+                  {efiTxid && (
+                    <p className="text-[10px] font-mono text-red-500 break-all">TXID: {efiTxid}</p>
+                  )}
+                </div>
+              )}
+
               {/* Status do Pagamento */}
-              {(isPaid || efiStatus) && (
+              {!efiStatus?.isConflict && (isPaid || efiStatus) && (
                 <div className={`text-center p-6 rounded-[2rem] border-2 ${isPaid ? 'bg-green-50 border-green-300' : 'bg-blue-50 border-blue-300'
                   }`}>
                   <p className={`font-black text-lg mb-1 ${isPaid ? 'text-green-700' : 'text-blue-700'
@@ -435,7 +450,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPri
               )}
 
               {/* PIX Copia e Cola (Visualização Única) */}
-              {pixCopiaCola && !isPaid && (
+              {pixCopiaCola && !isPaid && !efiStatus?.isConflict && (
                 <>
                   <div className="space-y-3">
                     <p className={`text-center text-sm font-black ${themeDarkText} uppercase tracking-widest`}>

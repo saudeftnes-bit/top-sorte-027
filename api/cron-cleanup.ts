@@ -1,37 +1,62 @@
-import { createClient } from '@supabase/supabase-js';
+import {
+    VercelRequest,
+    VercelResponse,
+    getSupabaseServerClient,
+    getEfiClient,
+    reconcileEfiWithDatabase,
+} from './_lib/efi-core.js';
 
-export default async function handler(req: any, res: any) {
+export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (req.method !== 'GET' && req.method !== 'POST') {
         return res.status(405).json({ error: 'Method not allowed' });
     }
 
+    const cronSecret = (process.env.CRON_SECRET || '').trim();
+    if (cronSecret && req.headers?.authorization !== `Bearer ${cronSecret}`) {
+        return res.status(401).json({ error: 'Unauthorized cron invocation' });
+    }
+
     try {
-        const supabaseUrl = process.env.VITE_SUPABASE_URL || '';
-        const supabaseKey = process.env.VITE_SUPABASE_ANON_KEY || ''; // Idealmente SERVICE_ROLE_KEY num ambiente real, mas mantemos o que existe
+        const supabase = getSupabaseServerClient(true);
+        const efipay = getEfiClient();
 
-        if (!supabaseUrl || !supabaseKey) {
-            return res.status(500).json({ error: 'Supabase credentials missing' });
+        // 1. Reconciliar diretamente com a Efí (cobranças CONCLUIDA nas últimas 2h + reservas prestes a expirar)
+        const reconcile = await reconcileEfiWithDatabase(supabase, efipay, {
+            lookbackHours: 2,
+            checkExpiringReservations: true,
+            checkAllActiveInDb: false,
+        });
+
+        // 2. Expirar seleções sem PIX vencidas e cancelar PIX vencidos NÃO pagos
+        const { data: expiredData, error: expError } = await supabase.rpc('expire_old_reservations');
+
+        if (expError) {
+            console.error('❌ [Cron] Erro ao expirar reservas:', expError);
+            return res.status(500).json({
+                error: expError.message,
+                reconcile,
+            });
         }
 
-        const supabase = createClient(supabaseUrl, supabaseKey);
-
-        const { data, error } = await supabase.rpc('expire_old_reservations');
-
-        if (error) {
-            console.error('❌ [Cron] Erro ao limpar reservas:', error);
-            return res.status(500).json({ error: error.message });
-        }
-
-        console.log(`🧹 [Cron] Limpeza concluída. Registros expirados afetados limitados pelas regras do banco.`);
+        const expiredCount = Array.isArray(expiredData)
+            ? Number(expiredData[0]?.expired_count ?? 0)
+            : Number(expiredData ?? 0);
 
         return res.status(200).json({
             success: true,
-            message: 'Limpeza de reservas expiradas concluída',
-            data: data
+            timestamp: new Date().toISOString(),
+            reconcile: {
+                checkedEfiConcluidas: reconcile.checkedEfiConcluidas,
+                checkedExpiringReservations: reconcile.checkedExpiringReservations,
+                confirmedCount: reconcile.confirmedCount,
+                recoveredCount: reconcile.recoveredCount,
+                conflictsCount: reconcile.conflictsCount,
+                errors: reconcile.errors,
+            },
+            expiredCount,
         });
-
     } catch (error: any) {
-        console.error('❌ [Cron] Exceção:', error);
-        return res.status(500).json({ error: error.message || 'Unknown error' });
+        console.error('❌ [Cron] Exceção:', error?.message || error);
+        return res.status(500).json({ error: error?.message || 'Unknown error' });
     }
 }
