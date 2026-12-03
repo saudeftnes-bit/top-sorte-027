@@ -12,7 +12,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     const cronSecret = (process.env.CRON_SECRET || '').trim();
-    if (cronSecret && req.headers?.authorization !== `Bearer ${cronSecret}`) {
+    const querySecret = typeof req.query?.secret === 'string' ? req.query.secret.trim() : '';
+    if (cronSecret && req.headers?.authorization !== `Bearer ${cronSecret}` && querySecret !== cronSecret) {
         return res.status(401).json({ error: 'Unauthorized cron invocation' });
     }
 
