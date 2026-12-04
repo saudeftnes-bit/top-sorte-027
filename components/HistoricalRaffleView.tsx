@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Raffle, Reservation } from '../types/database';
-import { getReservationsByRaffle } from '../lib/supabase-admin';
+import { getPublicReservationsByRaffle } from '../lib/supabase-admin';
 import RaffleSelection from './RaffleSelection';
 import { ReservationMap } from '../App';
 
@@ -19,7 +19,7 @@ export const HistoricalRaffleView: React.FC<HistoricalRaffleViewProps> = ({ raff
         const loadHistoricalData = async () => {
             try {
                 console.log(`📜 [History] Loading data for finished raffle: ${raffle.id}`);
-                const data = await getReservationsByRaffle(raffle.id);
+                const data = await getPublicReservationsByRaffle(raffle.id);
 
                 if (!isMounted) return;
 
@@ -28,7 +28,8 @@ export const HistoricalRaffleView: React.FC<HistoricalRaffleViewProps> = ({ raff
                     if (res.status !== 'cancelled') {
                         map[res.number] = {
                             name: res.buyer_name,
-                            status: res.status as 'available' | 'pending' | 'paid'
+                            status: res.status as 'available' | 'pending' | 'paid',
+                            txid: res.efi_txid || undefined,
                         };
                     }
                 });

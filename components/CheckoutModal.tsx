@@ -5,6 +5,7 @@ import { useReservationTimer } from '../hooks/useReservationTimer';
 import { useEfiPayment } from '../hooks/useEfiPayment';
 import { getOrCreateSessionId, cleanupSessionSelections } from '../lib/selection-manager';
 import { cleanupExpiredReservations } from '../lib/cleanup';
+import { normalizeRaffleNumbers } from '../lib/number-format';
 import ConfirmModal from './ConfirmModal';
 import PaymentReceipt from './PaymentReceipt';
 
@@ -73,24 +74,20 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPri
 
   const isPaid = isPaymentConfirmed || Boolean(efiStatus?.isPaid && !efiStatus?.isConflict);
 
-  // Monitorar confirmação via banco de dados (Global State)
+  // Monitorar confirmação via banco de dados exclusivamente pelo TXID da transação (nunca por nome)
   useEffect(() => {
-    if (step === 'payment' && !efiStatus?.isConflict && reservations && selectedNumbers.length > 0 && formData.name) {
-      const buyerNameNormalized = formData.name.trim().toLowerCase();
-      const allPaidForBuyer = selectedNumbers.every((num) => {
+    if (step === 'payment' && efiTxid && !efiStatus?.isConflict && reservations && selectedNumbers.length > 0) {
+      const allPaidForTxid = selectedNumbers.every((num) => {
         const res = reservations[num];
-        return (
-          res?.status === 'paid' &&
-          res?.name?.trim().toLowerCase() === buyerNameNormalized
-        );
+        return res?.status === 'paid' && res?.txid === efiTxid;
       });
 
-      if (allPaidForBuyer) {
-        console.log('✅ [Checkout] Pagamento confirmado via Banco de Dados para este comprador!');
+      if (allPaidForTxid) {
+        console.log('✅ [Checkout] Pagamento confirmado via Banco de Dados para TXID:', efiTxid);
         handleSuccess();
       }
     }
-  }, [reservations, selectedNumbers, step, formData.name, efiStatus?.isConflict]);
+  }, [reservations, selectedNumbers, step, efiTxid, efiStatus?.isConflict]);
 
   // States para modal personalizado
   const [showModal, setShowModal] = useState(false);
@@ -238,7 +235,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPri
         },
         body: JSON.stringify({
           raffleId,
-          numbers: Array.from(new Set(selectedNumbers.map(n => String(n).trim()))),
+          numbers: normalizeRaffleNumbers(selectedNumbers, raffle?.total_numbers),
           buyer: {
             name: formData.name,
             phone: formData.phone,

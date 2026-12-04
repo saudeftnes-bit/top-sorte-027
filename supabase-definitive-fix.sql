@@ -27,6 +27,12 @@ CREATE TABLE IF NOT EXISTS payment_conflicts (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS efi_txid_locks (
+    txid TEXT PRIMARY KEY,
+    locked_until TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
 -- 2. ÍNDICES DE DESEMPENHO E CONCORRÊNCIA
 CREATE INDEX IF NOT EXISTS idx_reservations_raffle_number
     ON reservations (raffle_id, number);
@@ -71,6 +77,10 @@ DROP FUNCTION IF EXISTS finalize_pix_charge_lock(text, uuid, numeric, text, text
 DROP FUNCTION IF EXISTS release_pix_lock(uuid, text[], text) CASCADE;
 DROP FUNCTION IF EXISTS release_verified_expired_pix(text, boolean) CASCADE;
 DROP FUNCTION IF EXISTS create_manual_reservation_atomic(uuid, text, text, text, text[], text, numeric) CASCADE;
+DROP FUNCTION IF EXISTS admin_confirm_manual_payment(uuid, numeric) CASCADE;
+DROP FUNCTION IF EXISTS claim_efi_txid_processing(text, integer) CASCADE;
+DROP FUNCTION IF EXISTS release_efi_txid_processing(text) CASCADE;
+DROP FUNCTION IF EXISTS normalize_raffle_number(text, integer) CASCADE;
 DROP FUNCTION IF EXISTS admin_delete_raffle(uuid) CASCADE;
 DROP FUNCTION IF EXISTS admin_reset_raffle(uuid) CASCADE;
 
@@ -150,6 +160,38 @@ CREATE TRIGGER trg_prevent_overwrite_paid
     FOR EACH ROW
     EXECUTE FUNCTION prevent_overwrite_paid();
 
+-- 4b. PADRONIZAÇÃO GLOBAL DE NÚMEROS DE COTA (MESMA REGRA DO FRONTEND E BACKEND)
+CREATE FUNCTION normalize_raffle_number(
+    p_number        text,
+    p_total_numbers integer DEFAULT 100
+)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path = public
+AS $$
+DECLARE
+    v_trimmed text := trim(COALESCE(p_number, ''));
+    v_total   integer := COALESCE(p_total_numbers, 0);
+    v_pad     integer := CASE WHEN v_total > 1000 THEN 4 WHEN v_total > 100 THEN 3 ELSE 2 END;
+    v_val     bigint;
+BEGIN
+    IF v_trimmed = '' THEN
+        RETURN NULL;
+    END IF;
+
+    IF v_trimmed ~ '^\d+$' THEN
+        v_val := v_trimmed::bigint;
+        IF v_total > 0 AND (v_val < 0 OR v_val >= v_total) THEN
+            RETURN NULL;
+        END IF;
+        RETURN lpad(v_val::text, v_pad, '0');
+    END IF;
+
+    RETURN NULL;
+END;
+$$;
+
 -- 5. SELEÇÃO TEMPORÁRIA ATÔMICA NA GRADE (PÚBLICA VIA RPC)
 CREATE FUNCTION reserve_number_atomic(
     p_raffle_id       uuid,
@@ -165,24 +207,26 @@ AS $$
 DECLARE
     v_existing      reservations%ROWTYPE;
     v_raffle_status text;
+    v_total_numbers integer;
     v_minutes       integer := GREATEST(COALESCE(p_expires_minutes, 3), 1);
     v_expires_at    timestamptz;
-    v_clean_number  text := trim(COALESCE(p_number, ''));
+    v_clean_number  text;
 BEGIN
     IF p_session_id IS NULL OR trim(p_session_id) = '' THEN
         RETURN jsonb_build_object('success', false, 'reason', 'invalid_session', 'message', 'Sessão inválida.');
     END IF;
 
-    IF v_clean_number = '' THEN
-        RETURN jsonb_build_object('success', false, 'reason', 'invalid_number', 'message', 'Número inválido.');
-    END IF;
-
-    SELECT status INTO v_raffle_status
+    SELECT status, total_numbers INTO v_raffle_status, v_total_numbers
     FROM raffles
     WHERE id = p_raffle_id;
 
     IF NOT FOUND OR v_raffle_status <> 'active' THEN
         RETURN jsonb_build_object('success', false, 'reason', 'inactive', 'message', 'Este sorteio não está ativo no momento.');
+    END IF;
+
+    v_clean_number := normalize_raffle_number(p_number, v_total_numbers);
+    IF v_clean_number IS NULL THEN
+        RETURN jsonb_build_object('success', false, 'reason', 'invalid_number', 'message', 'Número inválido para esta rifa.');
     END IF;
 
     -- Serializa cliques/checkouts simultâneos no mesmo (raffle_id, number), mesmo antes da linha existir
@@ -373,6 +417,7 @@ DECLARE
     v_lock_key            bigint;
     v_number              text;
     v_raffle_status       text;
+    v_total_numbers       integer;
     v_existing            reservations%ROWTYPE;
     v_blocked             text[] := ARRAY[]::text[];
     v_active_txids        text[] := ARRAY[]::text[];
@@ -397,23 +442,7 @@ BEGIN
         );
     END IF;
 
-    SELECT ARRAY(
-        SELECT DISTINCT trim(n)
-        FROM unnest(p_numbers) AS n
-        WHERE trim(n) <> ''
-        ORDER BY 1
-    ) INTO v_sorted_numbers;
-
-    IF v_sorted_numbers IS NULL OR array_length(v_sorted_numbers, 1) IS NULL THEN
-        RETURN jsonb_build_object(
-            'success', false,
-            'code', 'INVALID_NUMBERS',
-            'message', 'Nenhum número válido selecionado.',
-            'numbers', ARRAY[]::text[]
-        );
-    END IF;
-
-    SELECT status INTO v_raffle_status
+    SELECT status, total_numbers INTO v_raffle_status, v_total_numbers
     FROM raffles
     WHERE id = p_raffle_id
     FOR SHARE;
@@ -423,6 +452,22 @@ BEGIN
             'success', false,
             'code', 'RAFFLE_INACTIVE',
             'message', 'Esta rifa não está ativa para compras no momento.',
+            'numbers', ARRAY[]::text[]
+        );
+    END IF;
+
+    SELECT ARRAY(
+        SELECT DISTINCT normalize_raffle_number(n, v_total_numbers)
+        FROM unnest(p_numbers) AS n
+        WHERE normalize_raffle_number(n, v_total_numbers) IS NOT NULL
+        ORDER BY 1
+    ) INTO v_sorted_numbers;
+
+    IF v_sorted_numbers IS NULL OR array_length(v_sorted_numbers, 1) IS NULL THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'INVALID_NUMBERS',
+            'message', 'Nenhum número válido selecionado.',
             'numbers', ARRAY[]::text[]
         );
     END IF;
@@ -614,31 +659,32 @@ DECLARE
     v_lock_key       bigint;
     v_expected_count integer := 0;
     v_raffle_status  text;
+    v_total_numbers  integer;
     v_number         text;
     v_existing       reservations%ROWTYPE;
     v_bound_count    integer := 0;
     v_clean_buyer    text := trim(COALESCE(p_buyer_name, ''));
     v_clean_session  text := trim(COALESCE(p_session_id, ''));
 BEGIN
-    SELECT ARRAY(
-        SELECT DISTINCT trim(n)
-        FROM unnest(p_numbers) AS n
-        WHERE trim(n) <> ''
-        ORDER BY 1
-    ) INTO v_sorted_numbers;
-
-    v_expected_count := COALESCE(array_length(v_sorted_numbers, 1), 0);
-    IF v_expected_count = 0 OR v_clean_session = '' THEN
-        RAISE EXCEPTION 'Lista de números ou sessão inválida ao finalizar cobrança %.', p_txid;
-    END IF;
-
-    SELECT status INTO v_raffle_status
+    SELECT status, total_numbers INTO v_raffle_status, v_total_numbers
     FROM raffles
     WHERE id = p_raffle_id
     FOR SHARE;
 
     IF NOT FOUND OR v_raffle_status <> 'active' THEN
         RAISE EXCEPTION 'Rifa % não está mais ativa ao finalizar cobrança %.', p_raffle_id, p_txid;
+    END IF;
+
+    SELECT ARRAY(
+        SELECT DISTINCT normalize_raffle_number(n, v_total_numbers)
+        FROM unnest(p_numbers) AS n
+        WHERE normalize_raffle_number(n, v_total_numbers) IS NOT NULL
+        ORDER BY 1
+    ) INTO v_sorted_numbers;
+
+    v_expected_count := COALESCE(array_length(v_sorted_numbers, 1), 0);
+    IF v_expected_count = 0 OR v_clean_session = '' THEN
+        RAISE EXCEPTION 'Lista de números ou sessão inválida ao finalizar cobrança %.', p_txid;
     END IF;
 
     FOR v_lock_key IN
@@ -762,6 +808,7 @@ SET search_path = public
 AS $$
 DECLARE
     v_transaction      efi_transactions%ROWTYPE;
+    v_total_numbers    integer;
     v_numbers          text[];
     v_lock_key         bigint;
     v_expected_count   integer := 0;
@@ -772,6 +819,7 @@ DECLARE
     v_final_paid_cnt   integer := 0;
     v_conflicts        text[] := ARRAY[]::text[];
     v_price_per_number numeric := 0;
+    v_tx_buyer_name    text := '';
 BEGIN
     -- Travar linha da transação para evitar corrida entre webhook, polling e cron
     SELECT * INTO v_transaction
@@ -780,7 +828,8 @@ BEGIN
     FOR UPDATE;
 
     IF NOT FOUND THEN
-        -- Caso raro sem efi_transactions: tenta confirmar reservas já vinculadas
+        PERFORM pg_advisory_xact_lock(hashtextextended('tx:' || p_txid, 0));
+
         UPDATE reservations
         SET
             status         = 'paid',
@@ -808,11 +857,20 @@ BEGIN
         );
     END IF;
 
-    -- Parsear e ordenar numbers_json antes da checagem de idempotência
+    SELECT total_numbers INTO v_total_numbers
+    FROM raffles
+    WHERE id = v_transaction.raffle_id;
+
+    v_tx_buyer_name := trim(COALESCE(v_transaction.buyer_name, ''));
+    IF v_tx_buyer_name LIKE 'session\_%' ESCAPE '\' THEN
+        v_tx_buyer_name := '';
+    END IF;
+
+    -- Parsear e normalizar numbers_json antes da checagem de idempotência
     IF v_transaction.numbers_json IS NOT NULL AND v_transaction.numbers_json <> '' THEN
         BEGIN
             SELECT ARRAY(
-                SELECT DISTINCT trim(val)
+                SELECT DISTINCT COALESCE(normalize_raffle_number(val, v_total_numbers), trim(val))
                 FROM jsonb_array_elements_text(v_transaction.numbers_json::jsonb) AS val
                 WHERE trim(val) <> ''
                 ORDER BY 1
@@ -829,9 +887,10 @@ BEGIN
     WHERE efi_txid = p_txid
       AND status   = 'paid';
 
+    -- Curto-circuito idempotente APENAS se já estiver CONCLUIDA e 100% das cotas esperadas confirmadas
     IF v_transaction.status = 'CONCLUIDA'
-       AND ((v_expected_count > 0 AND v_already_paid_cnt >= v_expected_count)
-            OR (v_expected_count = 0 AND v_already_paid_cnt > 0)) THEN
+       AND v_expected_count > 0
+       AND v_already_paid_cnt >= v_expected_count THEN
         RETURN jsonb_build_object(
             'success', true,
             'idempotent', true,
@@ -871,7 +930,7 @@ BEGIN
                 ) VALUES (
                     v_transaction.raffle_id,
                     v_number,
-                    COALESCE(v_transaction.buyer_name, ''),
+                    v_tx_buyer_name,
                     COALESCE(v_transaction.buyer_phone, ''),
                     COALESCE(v_transaction.buyer_email, ''),
                     'paid',
@@ -903,7 +962,7 @@ BEGIN
                             p_txid,
                             v_existing.efi_txid,
                             v_existing.buyer_name,
-                            v_transaction.buyer_name,
+                            v_tx_buyer_name,
                             v_price_per_number,
                             'Pagamento recebido após número já pago por outro txid. Dono original preservado.'
                         );
@@ -929,7 +988,7 @@ BEGIN
                         p_txid,
                         v_existing.efi_txid,
                         v_existing.buyer_name,
-                        v_transaction.buyer_name,
+                        v_tx_buyer_name,
                         v_price_per_number,
                         'Conflito: número estava travado por outro txid ativo.'
                     );
@@ -938,7 +997,7 @@ BEGIN
                 UPDATE reservations
                 SET
                     status         = 'paid',
-                    buyer_name     = COALESCE(NULLIF(v_transaction.buyer_name, ''), buyer_name),
+                    buyer_name     = COALESCE(NULLIF(v_tx_buyer_name, ''), buyer_name),
                     buyer_phone    = COALESCE(NULLIF(v_transaction.buyer_phone, ''), buyer_phone),
                     buyer_email    = COALESCE(NULLIF(v_transaction.buyer_email, ''), buyer_email),
                     payment_amount = CASE WHEN COALESCE(payment_amount, 0) > 0 THEN payment_amount ELSE v_price_per_number END,
@@ -956,6 +1015,7 @@ BEGIN
         UPDATE reservations
         SET
             status         = 'paid',
+            buyer_name     = COALESCE(NULLIF(v_tx_buyer_name, ''), buyer_name),
             payment_method = 'efi',
             expires_at     = NULL,
             updated_at     = NOW()
@@ -970,10 +1030,17 @@ BEGIN
     WHERE efi_txid = p_txid
       AND status   = 'paid';
 
-    -- Só marcar efi_transactions como CONCLUIDA após confirmar todas as cotas (ou registrar conflito explícito)
-    IF (v_expected_count = 0 AND v_final_paid_cnt > 0)
-       OR (v_expected_count > 0 AND v_final_paid_cnt >= v_expected_count)
-       OR COALESCE(array_length(v_conflicts, 1), 0) > 0 THEN
+    -- Nunca marcar CONCLUIDA em caso de pagamento parcial ou conflito: marcar INCONSISTENTE!
+    IF COALESCE(array_length(v_conflicts, 1), 0) > 0
+       OR (v_expected_count > 0 AND v_final_paid_cnt < v_expected_count)
+       OR (v_expected_count = 0 AND v_final_paid_cnt = 0) THEN
+        UPDATE efi_transactions
+        SET
+            status     = 'INCONSISTENTE',
+            paid_at    = COALESCE(p_paid_at, paid_at, NOW()),
+            updated_at = NOW()
+        WHERE txid = p_txid;
+    ELSE
         UPDATE efi_transactions
         SET
             status     = 'CONCLUIDA',
@@ -989,8 +1056,8 @@ BEGIN
         'confirmed_count', v_final_paid_cnt,
         'expected_count', v_expected_count,
         'all_confirmed', (
-            (v_expected_count = 0 AND v_final_paid_cnt > 0)
-            OR (v_expected_count > 0 AND v_final_paid_cnt >= v_expected_count AND COALESCE(array_length(v_conflicts, 1), 0) = 0)
+            COALESCE(array_length(v_conflicts, 1), 0) = 0
+            AND ((v_expected_count = 0 AND v_final_paid_cnt > 0) OR (v_expected_count > 0 AND v_final_paid_cnt >= v_expected_count))
         ),
         'conflicts', to_jsonb(v_conflicts)
     );
@@ -1055,8 +1122,11 @@ BEGIN
     WHERE txid = v_clean_tx
     FOR UPDATE;
 
-    IF FOUND AND v_tx.status = 'CONCLUIDA' THEN
-        RETURN jsonb_build_object('released', 0, 'reason', 'already_concluida');
+    IF FOUND AND v_tx.status IN ('CONCLUIDA', 'INCONSISTENTE') THEN
+        RETURN jsonb_build_object(
+            'released', 0,
+            'reason', CASE WHEN v_tx.status = 'INCONSISTENTE' THEN 'inconsistent_tx' ELSE 'already_concluida' END
+        );
     END IF;
 
     PERFORM 1
@@ -1103,6 +1173,7 @@ AS $$
 DECLARE
     v_sorted_numbers text[];
     v_lock_key       bigint;
+    v_total_numbers  integer;
     v_number         text;
     v_existing       reservations%ROWTYPE;
     v_taken          text[] := ARRAY[]::text[];
@@ -1114,20 +1185,24 @@ BEGIN
         RETURN jsonb_build_object('success', false, 'code', 'INVALID_BUYER', 'message', 'Nome do comprador obrigatório.');
     END IF;
 
+    SELECT total_numbers INTO v_total_numbers
+    FROM raffles
+    WHERE id = p_raffle_id
+    FOR SHARE;
+
+    IF NOT FOUND THEN
+        RETURN jsonb_build_object('success', false, 'code', 'RAFFLE_NOT_FOUND', 'message', 'Rifa não encontrada.');
+    END IF;
+
     SELECT ARRAY(
-        SELECT DISTINCT trim(n)
+        SELECT DISTINCT normalize_raffle_number(n, v_total_numbers)
         FROM unnest(p_numbers) AS n
-        WHERE trim(n) <> ''
+        WHERE normalize_raffle_number(n, v_total_numbers) IS NOT NULL
         ORDER BY 1
     ) INTO v_sorted_numbers;
 
     IF v_sorted_numbers IS NULL OR array_length(v_sorted_numbers, 1) IS NULL THEN
-        RETURN jsonb_build_object('success', false, 'code', 'INVALID_NUMBERS', 'message', 'Nenhum número válido informado.');
-    END IF;
-
-    PERFORM 1 FROM raffles WHERE id = p_raffle_id FOR SHARE;
-    IF NOT FOUND THEN
-        RETURN jsonb_build_object('success', false, 'code', 'RAFFLE_NOT_FOUND', 'message', 'Rifa não encontrada.');
+        RETURN jsonb_build_object('success', false, 'code', 'INVALID_NUMBERS', 'message', 'Nenhum número válido para a grade desta rifa.');
     END IF;
 
     FOR v_lock_key IN
@@ -1242,6 +1317,127 @@ BEGIN
 END;
 $$;
 
+-- 11e. CONFIRMAÇÃO MANUAL ATÔMICA PELO ADMIN (COM LOCK FOR UPDATE)
+CREATE FUNCTION admin_confirm_manual_payment(
+    p_id     uuid,
+    p_amount numeric DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_res    reservations%ROWTYPE;
+    v_price  numeric := 0;
+BEGIN
+    SELECT * INTO v_res
+    FROM reservations
+    WHERE id = p_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RETURN jsonb_build_object('success', false, 'code', 'NOT_FOUND', 'message', 'Reserva não encontrada.');
+    END IF;
+
+    IF v_res.status = 'paid' THEN
+        RETURN jsonb_build_object('success', true, 'already_paid', true);
+    END IF;
+
+    v_price := COALESCE(p_amount, NULLIF(v_res.payment_amount, 0));
+    IF v_price IS NULL OR v_price <= 0 THEN
+        SELECT COALESCE(price_per_number, 0) INTO v_price
+        FROM raffles
+        WHERE id = v_res.raffle_id;
+    END IF;
+
+    UPDATE reservations
+    SET
+        status         = 'paid',
+        payment_amount = COALESCE(v_price, 0),
+        expires_at     = NULL,
+        updated_at     = NOW()
+    WHERE id = p_id;
+
+    RETURN jsonb_build_object('success', true, 'already_paid', false);
+END;
+$$;
+
+-- 11f. LEASE DISTRIBUÍDO POR TXID PARA WEBHOOKS MULTI-INSTÂNCIA
+CREATE FUNCTION claim_efi_txid_processing(
+    p_txid          text,
+    p_lease_seconds integer DEFAULT 20
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_clean_tx       text := trim(COALESCE(p_txid, ''));
+    v_tx             efi_transactions%ROWTYPE;
+    v_expected_cnt   integer := 0;
+    v_paid_cnt       integer := 0;
+    v_lease_until    timestamptz := NOW() + (GREATEST(COALESCE(p_lease_seconds, 20), 5) || ' seconds')::interval;
+    v_claimed        text;
+BEGIN
+    IF v_clean_tx = '' THEN
+        RETURN jsonb_build_object('claimed', false, 'already_concluida', false);
+    END IF;
+
+    SELECT * INTO v_tx
+    FROM efi_transactions
+    WHERE txid = v_clean_tx;
+
+    IF FOUND AND v_tx.status = 'CONCLUIDA' THEN
+        IF v_tx.numbers_json IS NOT NULL AND v_tx.numbers_json <> '' THEN
+            BEGIN
+                SELECT jsonb_array_length(v_tx.numbers_json::jsonb) INTO v_expected_cnt;
+            EXCEPTION WHEN OTHERS THEN
+                v_expected_cnt := 0;
+            END;
+        END IF;
+
+        SELECT COUNT(*) INTO v_paid_cnt
+        FROM reservations
+        WHERE efi_txid = v_clean_tx
+          AND status   = 'paid';
+
+        IF v_expected_cnt > 0 AND v_paid_cnt >= v_expected_cnt THEN
+            RETURN jsonb_build_object('claimed', false, 'already_concluida', true);
+        END IF;
+    END IF;
+
+    INSERT INTO efi_txid_locks (txid, locked_until, updated_at)
+    VALUES (v_clean_tx, v_lease_until, NOW())
+    ON CONFLICT (txid) DO UPDATE SET
+        locked_until = EXCLUDED.locked_until,
+        updated_at   = NOW()
+    WHERE efi_txid_locks.locked_until < NOW()
+    RETURNING txid INTO v_claimed;
+
+    RETURN jsonb_build_object(
+        'claimed', (v_claimed IS NOT NULL),
+        'already_concluida', false
+    );
+END;
+$$;
+
+CREATE FUNCTION release_efi_txid_processing(p_txid text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+    UPDATE efi_txid_locks
+    SET
+        locked_until = NOW() - INTERVAL '1 second',
+        updated_at   = NOW()
+    WHERE txid = trim(COALESCE(p_txid, ''));
+END;
+$$;
+
 -- 12. AUTO-FINALIZAÇÃO SEGURA DA RIFA (VERIFICAÇÃO REAL NO SERVIDOR)
 CREATE FUNCTION auto_finish_raffle_if_complete(p_raffle_id uuid)
 RETURNS jsonb
@@ -1295,6 +1491,7 @@ ALTER TABLE efi_transactions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE winner_photos ENABLE ROW LEVEL SECURITY;
 ALTER TABLE system_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payment_conflicts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE efi_txid_locks ENABLE ROW LEVEL SECURITY;
 
 DO $$
 DECLARE
@@ -1304,7 +1501,7 @@ BEGIN
         SELECT policyname, tablename
         FROM pg_policies
         WHERE schemaname = 'public'
-          AND tablename IN ('raffles', 'reservations', 'efi_transactions', 'winner_photos', 'system_settings', 'payment_conflicts')
+          AND tablename IN ('raffles', 'reservations', 'efi_transactions', 'winner_photos', 'system_settings', 'payment_conflicts', 'efi_txid_locks')
     LOOP
         EXECUTE format('DROP POLICY IF EXISTS %I ON %I', pol.policyname, pol.tablename);
     END LOOP;
@@ -1323,6 +1520,7 @@ CREATE POLICY "service_all_efi_transactions"  ON efi_transactions  FOR ALL TO se
 CREATE POLICY "service_all_winner_photos"     ON winner_photos     FOR ALL TO service_role USING (true) WITH CHECK (true);
 CREATE POLICY "service_all_system_settings"   ON system_settings   FOR ALL TO service_role USING (true) WITH CHECK (true);
 CREATE POLICY "service_all_payment_conflicts" ON payment_conflicts FOR ALL TO service_role USING (true) WITH CHECK (true);
+CREATE POLICY "service_all_efi_txid_locks"    ON efi_txid_locks    FOR ALL TO service_role USING (true) WITH CHECK (true);
 
 -- Permissões de RPCs: restringir funções críticas apenas ao servidor (service_role)
 REVOKE ALL ON FUNCTION lock_numbers_for_pix(uuid, text[], text, text, text, text, integer) FROM PUBLIC, anon, authenticated;
@@ -1348,6 +1546,15 @@ GRANT EXECUTE ON FUNCTION admin_reset_raffle(uuid) TO service_role;
 
 REVOKE ALL ON FUNCTION admin_delete_raffle(uuid) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION admin_delete_raffle(uuid) TO service_role;
+
+REVOKE ALL ON FUNCTION admin_confirm_manual_payment(uuid, numeric) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION admin_confirm_manual_payment(uuid, numeric) TO service_role;
+
+REVOKE ALL ON FUNCTION claim_efi_txid_processing(text, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION claim_efi_txid_processing(text, integer) TO service_role;
+
+REVOKE ALL ON FUNCTION release_efi_txid_processing(text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION release_efi_txid_processing(text) TO service_role;
 
 -- Funções administrativas legadas (caso existam, independente da assinatura): tirar de anon/public
 DO $$

@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
+import { normalizeRaffleNumbers, isValidRaffleNumber } from '../../lib/number-format';
 
 interface ManualReservationModalProps {
     isOpen: boolean;
+    totalNumbers?: number;
     onClose: () => void;
     onConfirm: (data: { name: string; phone: string; paymentAmount: number; numbers: string[]; status: 'paid' | 'pending' }) => Promise<boolean>;
 }
@@ -18,7 +20,7 @@ function formatPhone(value: string): string {
 
 type Step = 'form' | 'confirm' | 'success';
 
-const ManualReservationModal: React.FC<ManualReservationModalProps> = ({ isOpen, onClose, onConfirm }) => {
+const ManualReservationModal: React.FC<ManualReservationModalProps> = ({ isOpen, totalNumbers, onClose, onConfirm }) => {
     const [name, setName] = useState('');
     const [phone, setPhone] = useState('');
     const [paymentAmount, setPaymentAmount] = useState('');
@@ -39,14 +41,21 @@ const ManualReservationModal: React.FC<ManualReservationModalProps> = ({ isOpen,
         e.preventDefault();
         setErrorMsg('');
 
-        const numbers = numbersInput
+        const rawList = numbersInput
             .split(/[\s,]+/)
             .map(n => n.trim())
-            .filter(n => n.length > 0)
-            .map(n => n.padStart(2, '0'));
+            .filter(n => n.length > 0);
+
+        const numbers = normalizeRaffleNumbers(rawList, totalNumbers);
 
         if (numbers.length === 0) {
             setErrorMsg('Por favor, insira pelo menos um número.');
+            return;
+        }
+
+        const invalid = numbers.filter(n => !isValidRaffleNumber(n, totalNumbers));
+        if (invalid.length > 0) {
+            setErrorMsg(`Números inválidos para esta grade: ${invalid.join(', ')}`);
             return;
         }
 

@@ -9,6 +9,7 @@ import {
     confirmPaymentAtomic,
     verifyAndReleasePixTxid,
 } from './_lib/efi-core.js';
+import { normalizeRaffleNumbers, isValidRaffleNumber } from '../lib/number-format.js';
 
 /**
  * Cancela cobranças ATIVA de uma rifa na Efí antes de resetar ou excluir a rifa inteira.
@@ -208,21 +209,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                         }
                     }
 
-                    updates.expires_at = null;
-                    if (!(Number(resData.payment_amount) > 0)) {
-                        const { data: raffleData } = await supabase
-                            .from('raffles')
-                            .select('price_per_number')
-                            .eq('id', resData.raffle_id)
-                            .maybeSingle();
-
-                        if (raffleData && Number(raffleData.price_per_number) > 0) {
-                            updates.payment_amount = Number(raffleData.price_per_number);
-                        }
-                    }
+                    const { data: confirmRes, error: confirmErr } = await supabase.rpc('admin_confirm_manual_payment', {
+                        p_id: id,
+                        p_amount: null,
+                    });
+                    if (confirmErr) return res.status(500).json({ error: confirmErr.message });
+                    if (!confirmRes?.success) return res.status(404).json({ error: confirmRes?.message || 'Reserva não encontrada.' });
+                    return res.status(200).json({ success: true });
                 }
 
-                const { error } = await supabase.from('reservations').update(updates).eq('id', id);
+                const { error } = await supabase
+                    .from('reservations')
+                    .update({ status, updated_at: new Date().toISOString() })
+                    .eq('id', id);
                 if (error) return res.status(500).json({ error: error.message });
                 return res.status(200).json({ success: true });
             }
@@ -254,17 +253,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                     }
                 }
 
-                const { error } = await supabase
-                    .from('reservations')
-                    .update({
-                        status: 'paid',
-                        payment_amount: amount,
-                        expires_at: null,
-                        updated_at: new Date().toISOString(),
-                    })
-                    .eq('id', id);
+                const { data: confirmRes, error: confirmErr } = await supabase.rpc('admin_confirm_manual_payment', {
+                    p_id: id,
+                    p_amount: amount ?? null,
+                });
 
-                if (error) return res.status(500).json({ error: error.message });
+                if (confirmErr) return res.status(500).json({ error: confirmErr.message });
+                if (!confirmRes?.success) return res.status(404).json({ error: confirmRes?.message || 'Reserva não encontrada.' });
                 return res.status(200).json({ success: true });
             }
 
@@ -377,12 +372,30 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                     return res.status(400).json({ error: 'Dados da reserva manual inválidos.' });
                 }
 
+                const { data: raffleInfo, error: raffleErr } = await supabase
+                    .from('raffles')
+                    .select('total_numbers')
+                    .eq('id', raffleId)
+                    .maybeSingle();
+
+                if (raffleErr || !raffleInfo) {
+                    return res.status(404).json({ error: 'Rifa não encontrada.' });
+                }
+
+                const normalizedNumbers = normalizeRaffleNumbers(numbers, raffleInfo.total_numbers);
+                if (
+                    normalizedNumbers.length === 0 ||
+                    normalizedNumbers.some(n => !isValidRaffleNumber(n, raffleInfo.total_numbers))
+                ) {
+                    return res.status(400).json({ error: 'Um ou mais números informados são inválidos para a grade desta rifa.' });
+                }
+
                 const { data: manualRes, error: rpcErr } = await supabase.rpc('create_manual_reservation_atomic', {
                     p_raffle_id: raffleId,
                     p_buyer_name: buyerName,
                     p_buyer_phone: buyerPhone || '',
                     p_buyer_email: buyerEmail || '',
-                    p_numbers: numbers.map((n: any) => String(n).trim()),
+                    p_numbers: normalizedNumbers,
                     p_status: status === 'pending' ? 'pending' : 'paid',
                     p_payment_amount: Number(paymentAmount) || 0,
                 });

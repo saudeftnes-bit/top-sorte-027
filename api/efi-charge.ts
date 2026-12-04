@@ -8,6 +8,7 @@ import {
     confirmPaymentAtomic,
     verifyAndReleasePixTxid,
 } from './_lib/efi-core.js';
+import { normalizeRaffleNumbers, isValidRaffleNumber } from '../lib/number-format.js';
 
 function generateTxid(): string {
     const timestamp = Date.now().toString(36);
@@ -16,17 +17,9 @@ function generateTxid(): string {
 }
 
 function isValidGridNumbers(numbers: string[], totalNumbers?: number | null): string | null {
-    const total = Number(totalNumbers || 0);
-    if (!total || total <= 0) return null;
-
-    const padLength = total > 1000 ? 4 : total > 100 ? 3 : 2;
     for (const num of numbers) {
-        if (!/^\d+$/.test(num) || num.length !== padLength) {
-            return `Número inválido na seleção: ${num}`;
-        }
-        const parsed = parseInt(num, 10);
-        if (isNaN(parsed) || parsed < 0 || parsed >= total) {
-            return `Número fora da grade deste sorteio: ${num}`;
+        if (!isValidRaffleNumber(num, totalNumbers)) {
+            return `Número inválido ou fora da grade deste sorteio: ${num}`;
         }
     }
     return null;
@@ -55,17 +48,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     try {
         const { raffleId, numbers: rawNumbers, buyer, totalPrice, paymentTimeout, sessionId } = req.body || {};
 
-        const numbers = Array.from(
-            new Set((rawNumbers || []).map((n: any) => String(n).trim()))
-        ).filter((n): n is string => Boolean(n));
-
+        const rawList = Array.isArray(rawNumbers) ? rawNumbers : [];
         const cleanBuyerName = String(buyer?.name || '').trim();
         const cleanBuyerPhone = String(buyer?.phone || '').trim();
         const cleanBuyerEmail = String(buyer?.email || '').trim();
         const cleanSessionId = String(sessionId || '').trim();
         const price = parseFloat(totalPrice);
 
-        if (!raffleId || numbers.length === 0 || !cleanBuyerName || !cleanSessionId || isNaN(price) || price <= 0) {
+        if (!raffleId || rawList.length === 0 || !cleanBuyerName || !cleanSessionId || isNaN(price) || price <= 0) {
             return res.status(400).json({ error: 'Dados inválidos, sessão ausente ou nenhum número válido selecionado.' });
         }
 
@@ -89,6 +79,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
         if (raffle.raffle_type === 'brinde') {
             return res.status(400).json({ error: 'Rifas do tipo brinde não aceitam cobrança PIX.' });
+        }
+
+        const numbers = normalizeRaffleNumbers(rawList, raffle.total_numbers);
+        if (numbers.length === 0) {
+            return res.status(400).json({ error: 'Nenhum número válido selecionado.' });
         }
 
         const gridValidationError = isValidGridNumbers(numbers, raffle.total_numbers);

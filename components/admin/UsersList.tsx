@@ -52,6 +52,7 @@ const UsersList: React.FC<UsersListProps> = ({ raffleId, onBack, onDataChanged }
         const buyersMap = new Map<string, BuyerData>();
 
         reservations.forEach((reservation) => {
+            if (reservation.status === 'cancelled') return;
             const key = reservation.buyer_phone || reservation.buyer_email || reservation.buyer_name;
 
             if (!buyersMap.has(key)) {
@@ -499,6 +500,7 @@ const UsersList: React.FC<UsersListProps> = ({ raffleId, onBack, onDataChanged }
 
             <ManualReservationModal
                 isOpen={showManualReservationModal}
+                totalNumbers={activeRaffle?.total_numbers}
                 onClose={() => setShowManualReservationModal(false)}
                 onConfirm={handleManualReservation}
             />

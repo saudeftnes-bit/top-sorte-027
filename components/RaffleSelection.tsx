@@ -1,5 +1,6 @@
 import React from 'react';
 import { ReservationMap } from '../App';
+import { generateOfficialGridNumbers } from '../lib/number-format';
 
 interface RaffleSelectionProps {
   selectedNumbers: string[];
@@ -32,12 +33,8 @@ const RaffleSelection: React.FC<RaffleSelectionProps> = ({
   onProceedToCheckout,
   onClearAll
 }) => {
-  // Gerar números baseado na quantidade total
-  const numbers = Array.from({ length: totalNumbers }, (_, i) => {
-    const num = i;
-    const padLength = totalNumbers > 1000 ? 4 : totalNumbers > 100 ? 3 : 2;
-    return num.toString().padStart(padLength, '0');
-  });
+  // Gerar números baseado na quantidade total (padrão global)
+  const numbers = generateOfficialGridNumbers(totalNumbers);
 
   // Verificar se TODOS os números estão pagos (para exibir a mensagem de grade completa)
   const allNumbersPaid = numbers.every(num => reservations[num]?.status === 'paid');
@@ -129,22 +126,27 @@ const RaffleSelection: React.FC<RaffleSelectionProps> = ({
           <div className="grid grid-cols-5 gap-1.5 sm:gap-2 mb-5">
           {numbers.map((num) => {
             const reservation = reservations[num];
-            const isUserSelected = selectedNumbers.includes(num);
-            const isOtherPending = reservation?.status === 'pending' && reservation.name !== sessionId;
             const isPaid = reservation?.status === 'paid';
+            const isOtherPending = reservation?.status === 'pending' && reservation.name !== sessionId;
+            const isUserSelected = selectedNumbers.includes(num);
 
-            if (isUserSelected) {
+            if (isPaid) {
+              const firstName = reservation?.name?.split(' ')[0] ?? '';
               return (
                 <button
                   key={num}
                   type="button"
-                  onClick={() => !isReadOnly && onToggleNumber(num)}
-                  disabled={isReadOnly}
-                  className="aspect-square rounded-lg sm:rounded-xl bg-gradient-to-b from-yellow-300 via-yellow-400 to-amber-500 text-slate-950 font-black text-base sm:text-lg flex flex-col items-center justify-center border-2 border-white shadow-[0_0_15px_rgba(255,215,0,0.7)] scale-95 transition-all active:scale-90"
-                  title="Cota Selecionada por você"
+                  disabled
+                  className="aspect-square rounded-lg sm:rounded-xl bg-gradient-to-b from-purple-800 to-purple-950 text-white font-black text-xs sm:text-sm flex flex-col items-center justify-center border-2 border-purple-500/60 shadow-md cursor-not-allowed"
+                  title={`Número vendido para ${reservation?.name || 'comprador'}`}
                 >
-                  <span className="text-[8px] leading-none text-slate-900 font-extrabold mb-0.5">✔ SEU</span>
-                  <span className="leading-none">{num}</span>
+                  <span className="leading-none text-xs sm:text-sm font-black">{num}</span>
+                  <span className="text-[6px] font-black uppercase text-purple-300 leading-none tracking-tight">PAGO</span>
+                  {firstName ? (
+                    <span className="text-[8px] sm:text-[9px] font-black text-purple-100 leading-tight mt-0.5 max-w-full truncate px-0.5 text-center">
+                      {firstName}
+                    </span>
+                  ) : null}
                 </button>
               );
             }
@@ -164,23 +166,18 @@ const RaffleSelection: React.FC<RaffleSelectionProps> = ({
               );
             }
 
-            if (isPaid) {
-              const firstName = reservation?.name?.split(' ')[0] ?? '';
+            if (isUserSelected) {
               return (
                 <button
                   key={num}
                   type="button"
-                  disabled
-                  className="aspect-square rounded-lg sm:rounded-xl bg-gradient-to-b from-purple-800 to-purple-950 text-white font-black text-xs sm:text-sm flex flex-col items-center justify-center border-2 border-purple-500/60 shadow-md cursor-not-allowed"
-                  title={`Número vendido para ${reservation?.name || 'comprador'}`}
+                  onClick={() => !isReadOnly && onToggleNumber(num)}
+                  disabled={isReadOnly}
+                  className="aspect-square rounded-lg sm:rounded-xl bg-gradient-to-b from-yellow-300 via-yellow-400 to-amber-500 text-slate-950 font-black text-base sm:text-lg flex flex-col items-center justify-center border-2 border-white shadow-[0_0_15px_rgba(255,215,0,0.7)] scale-95 transition-all active:scale-90"
+                  title="Cota Selecionada por você"
                 >
-                  <span className="leading-none text-xs sm:text-sm font-black">{num}</span>
-                  <span className="text-[6px] font-black uppercase text-purple-300 leading-none tracking-tight">PAGO</span>
-                  {firstName ? (
-                    <span className="text-[8px] sm:text-[9px] font-black text-purple-100 leading-tight mt-0.5 max-w-full truncate px-0.5 text-center">
-                      {firstName}
-                    </span>
-                  ) : null}
+                  <span className="text-[8px] leading-none text-slate-900 font-extrabold mb-0.5">✔ SEU</span>
+                  <span className="leading-none">{num}</span>
                 </button>
               );
             }

@@ -278,6 +278,14 @@ export async function verifyAndReleasePixTxid(
                 .eq('txid', cleanTxid)
                 .maybeSingle();
 
+            if (txRow?.status === 'INCONSISTENTE') {
+                return {
+                    outcome: 'still_active',
+                    finalStatus: 'INCONSISTENTE',
+                    conflict: true,
+                };
+            }
+
             if (txRow?.status === 'CONCLUIDA') {
                 const res = await confirmPaymentAtomic(supabase, cleanTxid);
                 if (res.failed) {

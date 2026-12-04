@@ -7,15 +7,16 @@ import FAQChatbot from './components/FAQChatbot';
 import { HistoricalRaffleView } from './components/HistoricalRaffleView';
 import AdminPanel from './components/admin/AdminPanel';
 import InstagramVideos from './components/InstagramVideos';
-import { getActiveRaffle, getReservationsByRaffle, subscribeToReservations, getPublicRaffles, checkMaintenanceMode } from './lib/supabase-admin';
+import { getActiveRaffle, getPublicReservationsByRaffle, subscribeToReservations, getPublicRaffles, checkMaintenanceMode, type PublicReservation } from './lib/supabase-admin';
 import { supabase } from './lib/supabase';
 import { getOrCreateSessionId, cleanupSessionSelections, createTemporarySelection, removeTemporarySelection } from './lib/selection-manager';
 import { cleanupExpiredReservations } from './lib/cleanup';
+import { generateOfficialGridNumbers } from './lib/number-format';
 import { useDarkMode } from './contexts/DarkModeContext';
-import type { Raffle, Reservation } from './types/database';
+import type { Raffle } from './types/database';
 
 export type NumberStatus = 'available' | 'pending' | 'paid';
-export type ReservationMap = Record<string, { name: string; status: NumberStatus }>;
+export type ReservationMap = Record<string, { name: string; status: NumberStatus; txid?: string }>;
 
 export type RaffleState = 'home' | 'selecting' | 'admin' | 'videos';
 
@@ -33,7 +34,7 @@ const App: React.FC = () => {
   const [featuredRaffle, setFeaturedRaffle] = useState<Raffle | null>(null); // The main 'active' raffle for the site
   const [selectedRaffle, setSelectedRaffle] = useState<Raffle | null>(null); // The raffle currently being viewed in grid
   const [publicRaffles, setPublicRaffles] = useState<Raffle[]>([]);
-  const [dbReservations, setDbReservations] = useState<Reservation[]>([]);
+  const [dbReservations, setDbReservations] = useState<PublicReservation[]>([]);
   const [maintenanceState, setMaintenanceState] = useState({ isMaintenance: false, message: '' });
 
   // Estado centralizado com status reais
@@ -313,15 +314,12 @@ const App: React.FC = () => {
 
         if (activeOne) {
           const nowMs = Date.now();
-          // Carregar estatísticas exclusivas da rifa principal (Home)
-          const activeOneReservations = await getReservationsByRaffle(activeOne.id);
+          // Carregar estatísticas exclusivas da rifa principal (Home) com paginação completa
+          const activeOneReservations = await getPublicReservationsByRaffle(activeOne.id);
           const totalReq = activeOne.total_numbers || 100;
-          const padLength = totalReq > 1000 ? 4 : totalReq > 100 ? 3 : 2;
 
-          // Conjunto oficial e estrito de cotas que pertencem a esta grade (ex: 00 a 99)
-          const officialGridNumbers = new Set(
-            Array.from({ length: totalReq }, (_, i) => i.toString().padStart(padLength, '0'))
-          );
+          // Conjunto oficial e estrito de cotas que pertencem a esta grade (padrão global)
+          const officialGridNumbers = new Set(generateOfficialGridNumbers(totalReq));
 
           // Contar apenas cotas oficiais que estão efetivamente pagas (sem duplicidade ou números fora da grade)
           const paidOfficialNumbers = new Set(
@@ -400,8 +398,8 @@ const App: React.FC = () => {
       // GUARDRAIL 0: Verificar se esta ainda é a ID de interesse ANTES de gastar rede
       if (lastRequestedRaffleId.current !== raffleId) return;
 
-      // Load reservations
-      const reservationsData = await getReservationsByRaffle(raffleId);
+      // Load reservations (paginação completa por cursor sem cache obsoleto)
+      const reservationsData = await getPublicReservationsByRaffle(raffleId);
 
       // GUARDRAIL 1: Verificar se esta ainda é a última ID que o usuário pediu
       if (lastRequestedRaffleId.current !== raffleId) {
@@ -420,6 +418,7 @@ const App: React.FC = () => {
           reservationsMap[res.number] = {
             name: res.buyer_name,
             status: 'paid',
+            txid: res.efi_txid || undefined,
           };
         } else if (res.status === 'pending') {
           const expiresAtMs = res.expires_at ? new Date(res.expires_at).getTime() : 0;
@@ -429,6 +428,7 @@ const App: React.FC = () => {
             reservationsMap[res.number] = {
               name: res.buyer_name,
               status: 'pending',
+              txid: res.efi_txid || undefined,
             };
           }
         }
@@ -437,6 +437,20 @@ const App: React.FC = () => {
       // Aplicar estados de forma coordenada
       setDbReservations(reservationsData);
       setReservations(reservationsMap);
+
+      // Se não há PIX em andamento no checkout, remove da seleção local números já tomados no banco
+      if (!hasActivePix && !isCheckoutOpen) {
+        setSelectedNumbers(prev => {
+          const filtered = prev.filter(num => {
+            const r = reservationsMap[num];
+            if (!r) return true;
+            if (r.status === 'paid') return false;
+            if (r.status === 'pending' && r.name !== sessionId.current) return false;
+            return true;
+          });
+          return filtered.length === prev.length ? prev : filtered;
+        });
+      }
 
       // Verificação final preventiva
       setSelectedRaffle(current => {

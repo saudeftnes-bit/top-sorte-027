@@ -175,15 +175,96 @@ export async function createRaffle(raffle: Omit<Raffle, 'id' | 'created_at' | 'u
 
 // ==================== RESERVATION OPERATIONS ====================
 
-export async function getReservationsByRaffle(raffleId: string): Promise<Reservation[]> {
-    const { data, error } = await supabase
-        .from('reservations')
-        .select('*')
-        .eq('raffle_id', raffleId)
-        .order('created_at', { ascending: false })
-        .limit(10000);
+export interface PublicReservation {
+    id: string;
+    raffle_id: string;
+    number: string;
+    buyer_name: string;
+    status: 'pending' | 'paid' | 'cancelled';
+    efi_txid?: string;
+    expires_at?: string;
+    created_at: string;
+}
 
-    if (error) {
+/**
+ * Busca 100% das reservas públicas de uma rifa usando paginação por cursor (id ASC),
+ * garantindo que novas inserções concorrentes nunca desloquem páginas nem percam registros.
+ * Nunca utiliza fallback de cache local para não exibir dados desatualizados na grade.
+ */
+export async function getPublicReservationsByRaffle(raffleId: string): Promise<PublicReservation[]> {
+    const PAGE_SIZE = 1000;
+    const allRows: PublicReservation[] = [];
+    let lastId: string | null = null;
+
+    while (true) {
+        let query = supabase
+            .from('reservations')
+            .select('id, raffle_id, number, buyer_name, status, efi_txid, expires_at, created_at')
+            .eq('raffle_id', raffleId)
+            .order('id', { ascending: true })
+            .limit(PAGE_SIZE);
+
+        if (lastId) {
+            query = query.gt('id', lastId);
+        }
+
+        const { data, error } = await query;
+        if (error) {
+            throw error;
+        }
+
+        const page = (data || []) as PublicReservation[];
+        allRows.push(...page);
+
+        if (page.length < PAGE_SIZE) {
+            break;
+        }
+        lastId = page[page.length - 1].id;
+    }
+
+    return allRows;
+}
+
+export async function getReservationsByRaffle(raffleId: string): Promise<Reservation[]> {
+    const PAGE_SIZE = 1000;
+    const allRows: Reservation[] = [];
+    let lastId: string | null = null;
+
+    try {
+        while (true) {
+            let query = supabase
+                .from('reservations')
+                .select('*')
+                .eq('raffle_id', raffleId)
+                .order('id', { ascending: true })
+                .limit(PAGE_SIZE);
+
+            if (lastId) {
+                query = query.gt('id', lastId);
+            }
+
+            const { data, error } = await query;
+            if (error) throw error;
+
+            const page = (data || []) as Reservation[];
+            allRows.push(...page);
+
+            if (page.length < PAGE_SIZE) {
+                break;
+            }
+            lastId = page[page.length - 1].id;
+        }
+
+        allRows.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+
+        try {
+            localStorage.setItem(`admin_cache_reservations_${raffleId}`, JSON.stringify(allRows));
+        } catch {
+            // Ignore
+        }
+
+        return allRows;
+    } catch (error) {
         console.error('Error fetching reservations:', error);
         try {
             const cached = localStorage.getItem(`admin_cache_reservations_${raffleId}`);
@@ -195,14 +276,6 @@ export async function getReservationsByRaffle(raffleId: string): Promise<Reserva
         }
         return [];
     }
-
-    try {
-        if (data) localStorage.setItem(`admin_cache_reservations_${raffleId}`, JSON.stringify(data));
-    } catch {
-        // Ignore
-    }
-
-    return data || [];
 }
 
 export async function updateReservationStatus(id: string, status: 'pending' | 'paid' | 'cancelled'): Promise<boolean> {
