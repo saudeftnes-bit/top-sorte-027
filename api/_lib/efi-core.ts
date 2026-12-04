@@ -16,23 +16,27 @@ export interface ConfirmPaymentResult {
     errorMessage?: string;
 }
 
-export interface ReconcileSummary {
-    checkedEfiConcluidas: number;
-    checkedActiveTxids: number;
-    checkedExpiringReservations: number;
+export interface VerifyReleaseResult {
+    outcome: 'paid' | 'released' | 'still_active' | 'error';
+    finalStatus?: string;
+    confirmedCount?: number;
+    releasedCount?: number;
+    conflict?: boolean;
+    error?: string;
+}
+
+export interface BackgroundSyncSummary {
+    expiredTempCount: number;
+    checkedExpiredPix: number;
     confirmedCount: number;
+    releasedCount: number;
     recoveredCount: number;
+    checkedEfiConcluidas: number;
     conflictsCount: number;
     errors: string[];
-    details: Array<{
-        txid: string;
-        source: 'efi_list' | 'active_db' | 'expiring_reservation' | 'incomplete_concluida';
-        status: string;
-        confirmedCount: number;
-        expectedCount: number;
-        conflicts: string[];
-    }>;
 }
+
+const inFlightTxidResolutions = new Map<string, Promise<VerifyReleaseResult>>();
 
 export function setCorsHeaders(res: VercelResponse, methods: string = 'GET,OPTIONS,POST') {
     res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -139,21 +143,32 @@ export function verifyAdminAuth(req: VercelRequest): boolean {
 }
 
 /**
- * Cancela/remove cobrança na Efí caso o banco não consiga travar/vincular as cotas.
- * Evita QR Code pagável órfão sem reserva correspondente no banco.
+ * Cancela/remove cobrança na Efí caso o banco não consiga travar/vincular as cotas
+ * ou antes de liberar uma reserva expirada/cancelada.
  */
-export async function cancelEfiChargeSafely(efipay: any, txid: string): Promise<boolean> {
-    try {
-        await efipay.pixUpdateCharge(
-            { txid },
-            { status: 'REMOVIDA_PELO_USUARIO_RECEBEDOR' }
-        );
-        console.log(`🧹 [EFI Rollback] Cobrança ${txid} removida na Efí com sucesso.`);
-        return true;
-    } catch (err: any) {
-        console.error(`❌ [EFI Rollback] Falha ao remover cobrança ${txid} na Efí:`, err?.message || err);
-        return false;
+export async function cancelEfiChargeSafely(efipay: any, txid: string, retries: number = 2): Promise<boolean> {
+    for (let attempt = 0; attempt < retries; attempt++) {
+        try {
+            await efipay.pixUpdateCharge(
+                { txid },
+                { status: 'REMOVIDA_PELO_USUARIO_RECEBEDOR' }
+            );
+            console.log(`🧹 [EFI Rollback] Cobrança ${txid} removida na Efí com sucesso.`);
+            return true;
+        } catch (err: any) {
+            console.error(`❌ [EFI Rollback] Tentativa ${attempt + 1}/${retries} falhou ao remover ${txid}:`, err?.message || err);
+            if (attempt + 1 < retries) {
+                await new Promise(resolve => setTimeout(resolve, 200));
+            }
+        }
     }
+    return false;
+}
+
+function isEfiNotFoundError(err: any): boolean {
+    const status = err?.status ?? err?.response?.status ?? err?.statusCode;
+    const nome = String(err?.nome || err?.error || err?.response?.data?.nome || '').toLowerCase();
+    return status === 404 || nome === 'cobranca_nao_encontrada';
 }
 
 /**
@@ -230,6 +245,238 @@ export async function confirmPaymentAtomic(
     };
 }
 
+/**
+ * Verifica um txid diretamente na Efí ANTES de liberar qualquer número na grade:
+ * 1) Se já estiver CONCLUIDA na Efí (ou no banco) -> confirma como pago atomicamente e NÃO libera.
+ * 2) Se ainda estiver ATIVA na Efí -> remove a cobrança na Efí e RE-CONSULTA pixDetailCharge
+ *    para garantir que nenhum pagamento foi liquidado no mesmo milissegundo.
+ * 3) Somente após confirmar REMOVIDA_* (ou 404 inexistente), chama release_verified_expired_pix.
+ */
+export async function verifyAndReleasePixTxid(
+    supabase: SupabaseClient,
+    efipay: any,
+    txid: string,
+    options: { allowUnexpired?: boolean; deleteRow?: boolean } = {}
+): Promise<VerifyReleaseResult> {
+    const cleanTxid = String(txid || '').trim();
+    if (!cleanTxid) {
+        return { outcome: 'error', error: 'txid inválido' };
+    }
+
+    const flightKey = `${cleanTxid}:${options.deleteRow ? 'del' : 'cancel'}:${options.allowUnexpired ? 'force' : 'exp'}`;
+    const existingFlight = inFlightTxidResolutions.get(flightKey);
+    if (existingFlight) {
+        return existingFlight;
+    }
+
+    const promise = (async (): Promise<VerifyReleaseResult> => {
+        try {
+            // 1. Checar se o banco já registrou CONCLUIDA
+            const { data: txRow } = await supabase
+                .from('efi_transactions')
+                .select('txid, status')
+                .eq('txid', cleanTxid)
+                .maybeSingle();
+
+            if (txRow?.status === 'CONCLUIDA') {
+                const res = await confirmPaymentAtomic(supabase, cleanTxid);
+                if (res.failed) {
+                    return { outcome: 'error', error: res.errorMessage };
+                }
+                return {
+                    outcome: 'paid',
+                    finalStatus: 'CONCLUIDA',
+                    confirmedCount: res.updated || res.confirmedCount,
+                    conflict: res.conflict,
+                };
+            }
+
+            // 2. Consultar status oficial na Efí
+            let detail: any;
+            try {
+                detail = await efipay.pixDetailCharge({ txid: cleanTxid });
+            } catch (err: any) {
+                if (!isEfiNotFoundError(err)) {
+                    return { outcome: 'error', error: `Erro ao consultar Efí (${cleanTxid}): ${err?.message || err}` };
+                }
+                // Cobrança não existe mais na Efí e não estava CONCLUIDA no banco -> pode liberar com segurança
+                const { data: relData, error: relErr } = await supabase.rpc('release_verified_expired_pix', {
+                    p_txid: cleanTxid,
+                    p_delete: Boolean(options.deleteRow),
+                });
+                if (relErr) {
+                    return { outcome: 'error', error: relErr.message };
+                }
+                return {
+                    outcome: 'released',
+                    finalStatus: 'NOT_FOUND',
+                    releasedCount: Number(relData?.released ?? 0),
+                };
+            }
+
+            if (detail?.status === 'CONCLUIDA') {
+                const res = await confirmPaymentAtomic(supabase, cleanTxid, detail.pix?.[0]?.horario || null);
+                if (res.failed) {
+                    return { outcome: 'error', error: res.errorMessage };
+                }
+                return {
+                    outcome: 'paid',
+                    finalStatus: 'CONCLUIDA',
+                    confirmedCount: res.updated || res.confirmedCount,
+                    conflict: res.conflict,
+                };
+            }
+
+            let finalStatus = String(detail?.status || '');
+
+            // 3. Se ainda está ATIVA na Efí, só cancelar se já expirou no banco (ou allowUnexpired = true)
+            if (finalStatus === 'ATIVA') {
+                if (!options.allowUnexpired) {
+                    const { data: rows } = await supabase
+                        .from('reservations')
+                        .select('expires_at')
+                        .eq('efi_txid', cleanTxid)
+                        .eq('status', 'pending');
+
+                    const nowMs = Date.now();
+                    const stillValid = (rows || []).some(
+                        (r: any) => !r.expires_at || new Date(r.expires_at).getTime() > nowMs
+                    );
+                    if (stillValid) {
+                        return { outcome: 'still_active', finalStatus: 'ATIVA' };
+                    }
+                }
+
+                await cancelEfiChargeSafely(efipay, cleanTxid);
+
+                // Re-consulta obrigatória após cancelar na Efí para eliminar corrida de milissegundos
+                try {
+                    detail = await efipay.pixDetailCharge({ txid: cleanTxid });
+                } catch (reErr: any) {
+                    return { outcome: 'error', error: `Falha na re-checagem Efí (${cleanTxid}): ${reErr?.message || reErr}` };
+                }
+
+                if (detail?.status === 'CONCLUIDA') {
+                    const res = await confirmPaymentAtomic(supabase, cleanTxid, detail.pix?.[0]?.horario || null);
+                    if (res.failed) {
+                        return { outcome: 'error', error: res.errorMessage };
+                    }
+                    return {
+                        outcome: 'paid',
+                        finalStatus: 'CONCLUIDA',
+                        confirmedCount: res.updated || res.confirmedCount,
+                        conflict: res.conflict,
+                    };
+                }
+
+                finalStatus = String(detail?.status || '');
+                if (finalStatus === 'ATIVA') {
+                    return { outcome: 'still_active', finalStatus: 'ATIVA' };
+                }
+            }
+
+            // 4. Somente após confirmação de status não pagável na Efí (REMOVIDA_*)
+            await supabase
+                .from('efi_transactions')
+                .update({
+                    status: finalStatus || 'REMOVIDA_PELO_USUARIO_RECEBEDOR',
+                    updated_at: new Date().toISOString(),
+                })
+                .eq('txid', cleanTxid)
+                .neq('status', 'CONCLUIDA');
+
+            const { data: relData, error: relErr } = await supabase.rpc('release_verified_expired_pix', {
+                p_txid: cleanTxid,
+                p_delete: Boolean(options.deleteRow),
+            });
+
+            if (relErr) {
+                return { outcome: 'error', error: relErr.message };
+            }
+
+            if (relData?.reason === 'already_concluida') {
+                const res = await confirmPaymentAtomic(supabase, cleanTxid);
+                return {
+                    outcome: 'paid',
+                    finalStatus: 'CONCLUIDA',
+                    confirmedCount: res.updated || res.confirmedCount,
+                    conflict: res.conflict,
+                };
+            }
+
+            return {
+                outcome: 'released',
+                finalStatus,
+                releasedCount: Number(relData?.released ?? 0),
+            };
+        } finally {
+            inFlightTxidResolutions.delete(flightKey);
+        }
+    })();
+
+    inFlightTxidResolutions.set(flightKey, promise);
+    return promise;
+}
+
+/**
+ * Busca reservas pending com efi_txid já expiradas (expires_at <= NOW()) e executa
+ * verificação + cancelamento na Efí antes de liberar na grade.
+ */
+export async function resolveExpiredPendingPix(
+    supabase: SupabaseClient,
+    efipay: any,
+    options: { txid?: string; limit?: number } = {}
+): Promise<{
+    checked: number;
+    confirmedCount: number;
+    releasedCount: number;
+    conflictsCount: number;
+    errors: string[];
+}> {
+    const out = {
+        checked: 0,
+        confirmedCount: 0,
+        releasedCount: 0,
+        conflictsCount: 0,
+        errors: [] as string[],
+    };
+
+    const nowIso = new Date().toISOString();
+    let query = supabase
+        .from('reservations')
+        .select('efi_txid')
+        .eq('status', 'pending')
+        .not('efi_txid', 'is', null)
+        .lt('expires_at', nowIso)
+        .limit(options.limit ?? 30);
+
+    if (options.txid) {
+        query = query.eq('efi_txid', options.txid);
+    }
+
+    const { data: rows, error } = await query;
+    if (error) {
+        out.errors.push(`expired_pix_query: ${error.message}`);
+        return out;
+    }
+
+    const txids = Array.from(new Set((rows || []).map((r: any) => r.efi_txid).filter(Boolean) as string[]));
+    for (const txid of txids) {
+        out.checked++;
+        const res = await verifyAndReleasePixTxid(supabase, efipay, txid);
+        if (res.outcome === 'paid') {
+            out.confirmedCount += res.confirmedCount || 0;
+            if (res.conflict) out.conflictsCount++;
+        } else if (res.outcome === 'released') {
+            out.releasedCount += res.releasedCount || 0;
+        } else if (res.outcome === 'error' && res.error) {
+            out.errors.push(res.error);
+        }
+    }
+
+    return out;
+}
+
 function parseNumbersJsonCount(numbersJson: string | null | undefined): number {
     if (!numbersJson) return 0;
     try {
@@ -240,108 +487,83 @@ function parseNumbersJsonCount(numbersJson: string | null | undefined): number {
     }
 }
 
+function extractRpcInt(data: unknown): number {
+    if (typeof data === 'number') return data;
+    if (Array.isArray(data) && data.length > 0) {
+        const first = data[0] as Record<string, unknown>;
+        return Number(first?.expired_count ?? first?.deleted_count ?? 0);
+    }
+    return 0;
+}
+
 /**
- * Reconciliação ativa direta com a Efí + reparo de transações CONCLUIDA incompletas.
- * Usada por: /api/cron-cleanup, /api/pre-cleanup e /api/efi-recover.
+ * Rotina automática de segundo plano (chamada por /api/pre-cleanup e /api/cron-cleanup):
+ * 1. Expira seleções temporárias sem PIX (efi_txid IS NULL).
+ * 2. Verifica/cancela na Efí reservas PIX expiradas antes de liberar na grade.
+ * 3. Garante que qualquer cobrança CONCLUIDA na Efí (mesmo se webhook falhou) seja confirmada.
  */
-export async function reconcileEfiWithDatabase(
+export async function runAutomatedBackgroundSync(
     supabase: SupabaseClient,
     efipay: any,
     options: {
         lookbackHours?: number;
-        raffleId?: string;
-        txid?: string;
-        checkExpiringReservations?: boolean;
-        checkAllActiveInDb?: boolean;
+        skipEfiListIfIdle?: boolean;
+        onlyExpiredForTxid?: string;
     } = {}
-): Promise<ReconcileSummary> {
-    const summary: ReconcileSummary = {
-        checkedEfiConcluidas: 0,
-        checkedActiveTxids: 0,
-        checkedExpiringReservations: 0,
+): Promise<BackgroundSyncSummary> {
+    const summary: BackgroundSyncSummary = {
+        expiredTempCount: 0,
+        checkedExpiredPix: 0,
         confirmedCount: 0,
+        releasedCount: 0,
         recoveredCount: 0,
+        checkedEfiConcluidas: 0,
         conflictsCount: 0,
         errors: [],
-        details: [],
     };
 
-    const processedTxids = new Set<string>();
+    // 1. Limpar seleções temporárias sem PIX (efi_txid IS NULL)
+    const { data: expData, error: expErr } = await supabase.rpc('expire_old_reservations');
+    if (expErr) {
+        summary.errors.push(`expire_old_reservations: ${expErr.message}`);
+    } else {
+        summary.expiredTempCount = extractRpcInt(expData);
+    }
+
+    // 2. Verificar/cancelar na Efí reservas com efi_txid expiradas antes de liberar
+    const expPix = await resolveExpiredPendingPix(supabase, efipay, {
+        txid: options.onlyExpiredForTxid,
+    });
+    summary.checkedExpiredPix = expPix.checked;
+    summary.confirmedCount += expPix.confirmedCount;
+    summary.releasedCount += expPix.releasedCount;
+    summary.conflictsCount += expPix.conflictsCount;
+    summary.errors.push(...expPix.errors);
+
+    if (options.onlyExpiredForTxid) {
+        return summary;
+    }
+
     const toEfiIso = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
     const lookbackHours = options.lookbackHours ?? 2;
     const sinceIso = toEfiIso(Date.now() - lookbackHours * 60 * 60 * 1000);
     const nowIso = toEfiIso(Date.now());
+    const processedTxids = new Set<string>();
 
-    // 1. Se um txid específico foi pedido, checar direto na Efí primeiro
-    if (options.txid) {
-        processedTxids.add(options.txid);
-        summary.checkedActiveTxids++;
-        try {
-            const charge = await efipay.pixDetailCharge({ txid: options.txid });
-            if (charge?.status === 'CONCLUIDA') {
-                const res = await confirmPaymentAtomic(supabase, options.txid, charge.pix?.[0]?.horario || null);
-                summary.details.push({
-                    txid: options.txid,
-                    source: 'active_db',
-                    status: res.ok ? 'CONFIRMED' : res.conflict ? 'CONFLICT' : 'FAILED',
-                    confirmedCount: res.confirmedCount,
-                    expectedCount: res.expectedCount,
-                    conflicts: res.conflicts,
-                });
-                if (res.ok) summary.confirmedCount += res.updated || res.confirmedCount;
-                if (res.conflict) summary.conflictsCount++;
-                if (res.failed && res.errorMessage) summary.errors.push(res.errorMessage);
-            }
-        } catch (err: any) {
-            summary.errors.push(`txid ${options.txid}: ${err?.message || err}`);
-        }
-        return summary;
+    // Se skipEfiListIfIdle=true (ex: pre-cleanup frequente), só consulta pixListCharges se houver ATIVA recente
+    let shouldCheckEfiList = !options.skipEfiListIfIdle;
+    if (options.skipEfiListIfIdle) {
+        const { data: activeTxs } = await supabase
+            .from('efi_transactions')
+            .select('txid')
+            .eq('status', 'ATIVA')
+            .gte('created_at', sinceIso)
+            .limit(1);
+        shouldCheckEfiList = Boolean(activeTxs && activeTxs.length > 0);
     }
 
-    // 2. Verificar reservas 'pending' com efi_txid prestes a expirar ou já vencidas (protege antes do expire_old_reservations)
-    if (options.checkExpiringReservations) {
-        const twoMinutesAheadIso = new Date(Date.now() + 2 * 60 * 1000).toISOString();
-        const { data: expiringRows, error: expErr } = await supabase
-            .from('reservations')
-            .select('efi_txid')
-            .eq('status', 'pending')
-            .not('efi_txid', 'is', null)
-            .lt('expires_at', twoMinutesAheadIso)
-            .limit(50);
-
-        if (expErr) {
-            summary.errors.push(`expiring_query: ${expErr.message}`);
-        } else if (expiringRows && expiringRows.length > 0) {
-            const uniqueTxids = Array.from(new Set(expiringRows.map(r => r.efi_txid).filter(Boolean) as string[]));
-            for (const txid of uniqueTxids) {
-                if (processedTxids.has(txid)) continue;
-                processedTxids.add(txid);
-                summary.checkedExpiringReservations++;
-                try {
-                    const charge = await efipay.pixDetailCharge({ txid });
-                    if (charge?.status === 'CONCLUIDA') {
-                        const res = await confirmPaymentAtomic(supabase, txid, charge.pix?.[0]?.horario || null);
-                        summary.details.push({
-                            txid,
-                            source: 'expiring_reservation',
-                            status: res.ok ? 'CONFIRMED' : res.conflict ? 'CONFLICT' : 'FAILED',
-                            confirmedCount: res.confirmedCount,
-                            expectedCount: res.expectedCount,
-                            conflicts: res.conflicts,
-                        });
-                        if (res.ok) summary.confirmedCount += res.updated || res.confirmedCount;
-                        if (res.conflict) summary.conflictsCount++;
-                        if (res.failed && res.errorMessage) summary.errors.push(res.errorMessage);
-                    }
-                } catch (err: any) {
-                    summary.errors.push(`expiring ${txid}: ${err?.message || err}`);
-                }
-            }
-        }
-    }
-
-    // 3. Reconciliação em lote direto na Efí: buscar cobranças CONCLUIDA recentes
-    if (!options.raffleId) {
+    // 3. Confirmar automaticamente cobranças CONCLUIDA na Efí cujo webhook não chegou
+    if (shouldCheckEfiList) {
         try {
             let page = 0;
             const maxPages = 5;
@@ -359,16 +581,14 @@ export async function reconcileEfiWithDatabase(
                 const pageTxids = cobs.map(c => c.txid).filter(Boolean) as string[];
                 summary.checkedEfiConcluidas += pageTxids.length;
 
-                // Consultar no banco em lote quais dessas já estão confirmadas
                 const { data: dbTxs } = await supabase
                     .from('efi_transactions')
                     .select('txid, status, numbers_json')
                     .in('txid', pageTxids);
 
                 const dbTxMap = new Map((dbTxs || []).map(t => [t.txid, t]));
-
-                // Para aquelas que estão no nosso banco (pertencem ao Top Sorte)
                 const relevantTxids = pageTxids.filter(txid => dbTxMap.has(txid));
+
                 if (relevantTxids.length > 0) {
                     const { data: paidRows } = await supabase
                         .from('reservations')
@@ -399,14 +619,6 @@ export async function reconcileEfiWithDatabase(
                             processedTxids.add(txid);
                             const paidAt = cob.pix?.[0]?.horario || null;
                             const res = await confirmPaymentAtomic(supabase, txid, paidAt);
-                            summary.details.push({
-                                txid,
-                                source: 'efi_list',
-                                status: res.ok ? 'CONFIRMED' : res.conflict ? 'CONFLICT' : 'FAILED',
-                                confirmedCount: res.confirmedCount,
-                                expectedCount: res.expectedCount,
-                                conflicts: res.conflicts,
-                            });
                             if (res.ok) summary.confirmedCount += res.updated || res.confirmedCount;
                             if (res.conflict) summary.conflictsCount++;
                             if (res.failed && res.errorMessage) summary.errors.push(res.errorMessage);
@@ -422,64 +634,16 @@ export async function reconcileEfiWithDatabase(
         }
     }
 
-    // 4. Se for recuperação manual (ou filtrado por raffleId), checar transações ATIVA no banco diretamente na Efí
-    if (options.checkAllActiveInDb || options.raffleId) {
-        let activeQuery = supabase
-            .from('efi_transactions')
-            .select('txid')
-            .eq('status', 'ATIVA')
-            .order('created_at', { ascending: false })
-            .limit(100);
-
-        if (options.raffleId) {
-            activeQuery = activeQuery.eq('raffle_id', options.raffleId);
-        } else {
-            activeQuery = activeQuery.gte('created_at', sinceIso);
-        }
-
-        const { data: activeTxs } = await activeQuery;
-        for (const tx of activeTxs || []) {
-            if (!tx.txid || processedTxids.has(tx.txid)) continue;
-            processedTxids.add(tx.txid);
-            summary.checkedActiveTxids++;
-            try {
-                const charge = await efipay.pixDetailCharge({ txid: tx.txid });
-                if (charge?.status === 'CONCLUIDA') {
-                    const res = await confirmPaymentAtomic(supabase, tx.txid, charge.pix?.[0]?.horario || null);
-                    summary.details.push({
-                        txid: tx.txid,
-                        source: 'active_db',
-                        status: res.ok ? 'CONFIRMED' : res.conflict ? 'CONFLICT' : 'FAILED',
-                        confirmedCount: res.confirmedCount,
-                        expectedCount: res.expectedCount,
-                        conflicts: res.conflicts,
-                    });
-                    if (res.ok) summary.confirmedCount += res.updated || res.confirmedCount;
-                    if (res.conflict) summary.conflictsCount++;
-                    if (res.failed && res.errorMessage) summary.errors.push(res.errorMessage);
-                }
-            } catch (err: any) {
-                summary.errors.push(`active ${tx.txid}: ${err?.message || err}`);
-            }
-        }
-    }
-
-    // 5. Varrer transações marcadas CONCLUIDA no banco mas com cotas faltando na grade
-    let conclQuery = supabase
+    // 4. Garantir consistência de transações CONCLUIDA com cotas faltando na grade
+    const { data: conclTxs } = await supabase
         .from('efi_transactions')
         .select('txid, numbers_json, paid_at')
         .eq('status', 'CONCLUIDA')
         .not('numbers_json', 'is', null)
+        .gte('created_at', sinceIso)
         .order('created_at', { ascending: false })
-        .limit(200);
+        .limit(100);
 
-    if (options.raffleId) {
-        conclQuery = conclQuery.eq('raffle_id', options.raffleId);
-    } else {
-        conclQuery = conclQuery.gte('created_at', sinceIso);
-    }
-
-    const { data: conclTxs } = await conclQuery;
     if (conclTxs && conclTxs.length > 0) {
         const txids = conclTxs.map(t => t.txid);
         const { data: paidRows } = await supabase
@@ -502,14 +666,6 @@ export async function reconcileEfiWithDatabase(
             if (expected > 0 && paidCount < expected) {
                 processedTxids.add(tx.txid);
                 const res = await confirmPaymentAtomic(supabase, tx.txid, tx.paid_at);
-                summary.details.push({
-                    txid: tx.txid,
-                    source: 'incomplete_concluida',
-                    status: res.ok ? 'RECOVERED' : res.conflict ? 'CONFLICT' : 'FAILED',
-                    confirmedCount: res.confirmedCount,
-                    expectedCount: res.expectedCount,
-                    conflicts: res.conflicts,
-                });
                 if (res.ok) summary.recoveredCount += res.updated || res.confirmedCount;
                 if (res.conflict) summary.conflictsCount++;
                 if (res.failed && res.errorMessage) summary.errors.push(res.errorMessage);

@@ -246,43 +246,6 @@ export async function deleteReservations(ids: string[]): Promise<boolean> {
     return true;
 }
 
-// ==================== EFI RECONCILIATION (ADMIN) ====================
-
-export async function reconcileRaffleEfiPayments(raffleId?: string): Promise<{
-    ok: boolean;
-    confirmedCount?: number;
-    recoveredCount?: number;
-    conflictsCount?: number;
-    error?: string;
-}> {
-    const token = getAdminToken();
-    if (!token) {
-        return { ok: false, error: 'Sessão administrativa expirada. Faça login novamente.' };
-    }
-
-    try {
-        const qs = raffleId ? `?raffle_id=${encodeURIComponent(raffleId)}` : '';
-        const res = await fetch(`/api/efi-recover${qs}`, {
-            method: 'POST',
-            headers: {
-                Authorization: `Bearer ${token}`,
-            },
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-            return { ok: false, error: data?.error || `Erro HTTP ${res.status}` };
-        }
-        return {
-            ok: true,
-            confirmedCount: Number(data.confirmedCount || 0),
-            recoveredCount: Number(data.recoveredCount || 0),
-            conflictsCount: Number(data.conflictsCount || 0),
-        };
-    } catch (err: any) {
-        return { ok: false, error: err?.message || 'Erro de conexão com a reconciliação.' };
-    }
-}
-
 export async function getPaymentConflicts(raffleId?: string): Promise<any[]> {
     const result = await callAdminAction<any[]>('getPaymentConflicts', { raffleId });
     return result.ok && Array.isArray(result.data) ? result.data : [];

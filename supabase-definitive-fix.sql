@@ -69,6 +69,10 @@ DROP FUNCTION IF EXISTS lock_numbers_for_pix(uuid, text[], text, text, text, tex
 DROP FUNCTION IF EXISTS lock_numbers_for_pix(text, text[], text, text, text, text, integer) CASCADE;
 DROP FUNCTION IF EXISTS finalize_pix_charge_lock(text, uuid, numeric, text, text, text, text, text, text, text, text[], timestamptz) CASCADE;
 DROP FUNCTION IF EXISTS release_pix_lock(uuid, text[], text) CASCADE;
+DROP FUNCTION IF EXISTS release_verified_expired_pix(text, boolean) CASCADE;
+DROP FUNCTION IF EXISTS create_manual_reservation_atomic(uuid, text, text, text, text[], text, numeric) CASCADE;
+DROP FUNCTION IF EXISTS admin_delete_raffle(uuid) CASCADE;
+DROP FUNCTION IF EXISTS admin_reset_raffle(uuid) CASCADE;
 
 DROP FUNCTION IF EXISTS confirm_efi_payment(text) CASCADE;
 DROP FUNCTION IF EXISTS confirm_efi_payment(text, timestamptz) CASCADE;
@@ -82,13 +86,30 @@ DROP FUNCTION IF EXISTS delete_expired_reservations() CASCADE;
 DROP FUNCTION IF EXISTS cancel_reservation_atomic(uuid, text[], text) CASCADE;
 DROP FUNCTION IF EXISTS auto_finish_raffle_if_complete(uuid) CASCADE;
 
--- 4. TRIGGER DE PROTEÇÃO ABSOLUTA DE RESERVAS PAGAS
+-- 4. TRIGGER DE PROTEÇÃO ABSOLUTA DE RESERVAS PAGAS E PIX ATIVOS
 CREATE FUNCTION prevent_overwrite_paid()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SET search_path = public
 AS $$
 BEGIN
+    IF TG_OP = 'DELETE' THEN
+        IF OLD.status = 'paid'
+           AND COALESCE(current_setting('app.allow_paid_delete', true), '') <> 'true' THEN
+            RAISE EXCEPTION 'PROTEÇÃO: Número % (raffle %) já está pago e não pode ser excluído.',
+                OLD.number, OLD.raffle_id;
+        END IF;
+
+        IF OLD.status = 'pending'
+           AND OLD.efi_txid IS NOT NULL
+           AND COALESCE(current_setting('app.allow_verified_pix_release', true), '') <> 'true' THEN
+            RAISE EXCEPTION 'PROTEÇÃO: Número % (raffle %) possui PIX vinculado (%) e não pode ser excluído sem verificação na Efí.',
+                OLD.number, OLD.raffle_id, OLD.efi_txid;
+        END IF;
+
+        RETURN OLD;
+    END IF;
+
     IF OLD.status = 'paid' THEN
         IF NEW.status <> 'paid' THEN
             RAISE EXCEPTION 'PROTEÇÃO: Número % (raffle %) já está pago e não pode voltar para status %.',
@@ -104,6 +125,20 @@ BEGIN
             RAISE EXCEPTION 'PROTEÇÃO: Número % (raffle %) já pertence a % e não pode ser transferido para %.',
                 OLD.number, OLD.raffle_id, OLD.buyer_name, NEW.buyer_name;
         END IF;
+    ELSIF OLD.status = 'pending'
+       AND OLD.efi_txid IS NOT NULL
+       AND COALESCE(current_setting('app.allow_verified_pix_release', true), '') <> 'true' THEN
+        IF NEW.status = 'paid' THEN
+            IF NEW.efi_txid IS DISTINCT FROM OLD.efi_txid THEN
+                RAISE EXCEPTION 'PROTEÇÃO: Número % (raffle %) está travado pelo txid % e não pode ser pago pelo txid %.',
+                    OLD.number, OLD.raffle_id, OLD.efi_txid, NEW.efi_txid;
+            END IF;
+        ELSE
+            IF NEW.status <> 'pending' OR NEW.efi_txid IS DISTINCT FROM OLD.efi_txid THEN
+                RAISE EXCEPTION 'PROTEÇÃO: Número % (raffle %) possui PIX vinculado (%) e não pode ser liberado sem verificação na Efí.',
+                    OLD.number, OLD.raffle_id, OLD.efi_txid;
+            END IF;
+        END IF;
     END IF;
 
     RETURN NEW;
@@ -111,7 +146,7 @@ END;
 $$;
 
 CREATE TRIGGER trg_prevent_overwrite_paid
-    BEFORE UPDATE ON reservations
+    BEFORE UPDATE OR DELETE ON reservations
     FOR EACH ROW
     EXECUTE FUNCTION prevent_overwrite_paid();
 
@@ -132,9 +167,14 @@ DECLARE
     v_raffle_status text;
     v_minutes       integer := GREATEST(COALESCE(p_expires_minutes, 3), 1);
     v_expires_at    timestamptz;
+    v_clean_number  text := trim(COALESCE(p_number, ''));
 BEGIN
     IF p_session_id IS NULL OR trim(p_session_id) = '' THEN
         RETURN jsonb_build_object('success', false, 'reason', 'invalid_session', 'message', 'Sessão inválida.');
+    END IF;
+
+    IF v_clean_number = '' THEN
+        RETURN jsonb_build_object('success', false, 'reason', 'invalid_number', 'message', 'Número inválido.');
     END IF;
 
     SELECT status INTO v_raffle_status
@@ -145,10 +185,19 @@ BEGIN
         RETURN jsonb_build_object('success', false, 'reason', 'inactive', 'message', 'Este sorteio não está ativo no momento.');
     END IF;
 
+    -- Serializa cliques/checkouts simultâneos no mesmo (raffle_id, number), mesmo antes da linha existir
+    IF NOT pg_try_advisory_xact_lock(hashtextextended(p_raffle_id::text || '|' || v_clean_number, 0)) THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'reason', 'concurrent',
+            'message', 'Este número está sendo selecionado por outro participante neste exato instante.'
+        );
+    END IF;
+
     SELECT * INTO v_existing
     FROM reservations
     WHERE raffle_id = p_raffle_id
-      AND number    = trim(p_number)
+      AND number    = v_clean_number
     FOR UPDATE SKIP LOCKED;
 
     IF FOUND THEN
@@ -160,18 +209,19 @@ BEGIN
             );
         END IF;
 
+        -- Número com PIX vinculado NUNCA pode ser sobrescrito por clique na grade,
+        -- mesmo após expires_at — somente o servidor libera após verificar/cancelar na Efí.
+        IF v_existing.status = 'pending' AND v_existing.efi_txid IS NOT NULL THEN
+            RETURN jsonb_build_object(
+                'success', false,
+                'reason', 'pix_active',
+                'message', 'Este número está reservado em uma cobrança PIX em processamento.'
+            );
+        END IF;
+
         IF v_existing.status = 'pending'
            AND (v_existing.expires_at IS NULL OR v_existing.expires_at > NOW()) THEN
-            -- Número com PIX ativo nunca pode ser sobrescrito por clique na grade
-            IF v_existing.efi_txid IS NOT NULL THEN
-                RETURN jsonb_build_object(
-                    'success', false,
-                    'reason', 'pix_active',
-                    'message', 'Este número está em processo de pagamento PIX no momento.'
-                );
-            END IF;
-
-            IF COALESCE(NULLIF(v_existing.session_id, ''), v_existing.buyer_name) IS DISTINCT FROM p_session_id THEN
+            IF v_existing.session_id IS NULL OR v_existing.session_id IS DISTINCT FROM p_session_id THEN
                 RETURN jsonb_build_object(
                     'success', false,
                     'reason', 'reserved',
@@ -192,11 +242,12 @@ BEGIN
             expires_at  = v_expires_at,
             updated_at  = NOW()
         WHERE id = v_existing.id
-          AND status <> 'paid';
+          AND status <> 'paid'
+          AND NOT (status = 'pending' AND efi_txid IS NOT NULL);
     ELSE
         PERFORM 1 FROM reservations
         WHERE raffle_id = p_raffle_id
-          AND number    = trim(p_number);
+          AND number    = v_clean_number;
 
         IF FOUND THEN
             RETURN jsonb_build_object(
@@ -212,7 +263,7 @@ BEGIN
             raffle_id, number, session_id, buyer_name, buyer_email, buyer_phone,
             status, efi_txid, expires_at, created_at, updated_at
         ) VALUES (
-            p_raffle_id, trim(p_number), p_session_id, p_session_id,
+            p_raffle_id, v_clean_number, p_session_id, p_session_id,
             'temp_' || p_session_id || '@selecting.local',
             '', 'pending', NULL, v_expires_at, NOW(), NOW()
         );
@@ -299,10 +350,10 @@ END;
 $$;
 
 -- 7. BLOQUEIO ATÔMICO PARA CRIAÇÃO DE PIX (SOMENTE SERVIDOR / SERVICE_ROLE)
---    - Ordena p_numbers para eliminar deadlocks entre compras concorrentes.
---    - NUNCA zera efi_txid de cobrança ativa!
---    - Se a mesma sessão já tem exatamente um PIX ATIVA cobrindo os mesmos números,
---      retorna existing_txid para reuso idempotente sem duplicar cobrança na Efí.
+--    - Serializa por advisory lock 64-bit em ordem determinística (evita race mesmo sem linha no banco).
+--    - NUNCA sobrescreve ou zera efi_txid de cobrança vinculada (mesmo após expires_at)!
+--    - Se houver PIX expirado de outro comprador, sinaliza EXPIRED_PIX_NEEDS_CHECK para o servidor
+--      verificar/cancelar diretamente na Efí antes de liberar.
 CREATE FUNCTION lock_numbers_for_pix(
     p_raffle_id       uuid,
     p_numbers         text[],
@@ -318,20 +369,34 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-    v_sorted_numbers   text[];
-    v_number           text;
-    v_existing         reservations%ROWTYPE;
-    v_blocked          text[] := ARRAY[]::text[];
-    v_active_txids     text[] := ARRAY[]::text[];
-    v_pix_conflicts    text[] := ARRAY[]::text[];
-    v_reuse_txid       text;
-    v_reuse_tx_status  text;
-    v_tx_row_count     integer := 0;
-    v_expires_at       timestamptz;
-    v_timeout          integer := GREATEST(COALESCE(p_timeout_seconds, 300), 60);
-    v_clean_buyer      text := trim(COALESCE(p_buyer_name, ''));
-    v_clean_session    text := trim(COALESCE(p_session_id, ''));
+    v_sorted_numbers      text[];
+    v_lock_key            bigint;
+    v_number              text;
+    v_raffle_status       text;
+    v_existing            reservations%ROWTYPE;
+    v_blocked             text[] := ARRAY[]::text[];
+    v_active_txids        text[] := ARRAY[]::text[];
+    v_pix_conflicts       text[] := ARRAY[]::text[];
+    v_expired_txids       text[] := ARRAY[]::text[];
+    v_expired_pix_numbers text[] := ARRAY[]::text[];
+    v_reuse_txid          text;
+    v_reuse_tx_status     text;
+    v_tx_row_count        integer := 0;
+    v_locked_cnt          integer := 0;
+    v_expires_at          timestamptz;
+    v_timeout             integer := GREATEST(COALESCE(p_timeout_seconds, 300), 60);
+    v_clean_buyer         text := trim(COALESCE(p_buyer_name, ''));
+    v_clean_session       text := trim(COALESCE(p_session_id, ''));
 BEGIN
+    IF v_clean_session = '' OR v_clean_buyer = '' THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'INVALID_SESSION',
+            'message', 'Sessão ou comprador inválido.',
+            'numbers', ARRAY[]::text[]
+        );
+    END IF;
+
     SELECT ARRAY(
         SELECT DISTINCT trim(n)
         FROM unnest(p_numbers) AS n
@@ -348,7 +413,30 @@ BEGIN
         );
     END IF;
 
-    -- Fase 1: Adquirir locks FOR UPDATE em ordem determinística (sem deadlock)
+    SELECT status INTO v_raffle_status
+    FROM raffles
+    WHERE id = p_raffle_id
+    FOR SHARE;
+
+    IF NOT FOUND OR v_raffle_status <> 'active' THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'RAFFLE_INACTIVE',
+            'message', 'Esta rifa não está ativa para compras no momento.',
+            'numbers', ARRAY[]::text[]
+        );
+    END IF;
+
+    -- Fase 0: Advisory locks 64-bit em ordem determinística (serializa mesmo se a linha não existir)
+    FOR v_lock_key IN
+        SELECT DISTINCT hashtextextended(p_raffle_id::text || '|' || n, 0) AS lk
+        FROM unnest(v_sorted_numbers) AS n
+        ORDER BY lk
+    LOOP
+        PERFORM pg_advisory_xact_lock(v_lock_key);
+    END LOOP;
+
+    -- Fase 1: Adquirir locks FOR UPDATE nas linhas existentes
     FOREACH v_number IN ARRAY v_sorted_numbers LOOP
         SELECT * INTO v_existing
         FROM reservations
@@ -360,26 +448,28 @@ BEGIN
             IF v_existing.status = 'paid' THEN
                 v_blocked := array_append(v_blocked, v_number);
 
-            ELSIF v_existing.status = 'pending'
-               AND (v_existing.expires_at IS NULL OR v_existing.expires_at > NOW()) THEN
-
+            ELSIF v_existing.status = 'pending' THEN
                 IF v_existing.efi_txid IS NOT NULL THEN
-                    -- Já possui PIX ativo na grade!
-                    IF v_clean_session <> ''
-                       AND COALESCE(NULLIF(v_existing.session_id, ''), '') = v_clean_session THEN
+                    IF v_existing.session_id IS NOT NULL
+                       AND v_existing.session_id = v_clean_session THEN
                         IF NOT (v_existing.efi_txid = ANY(v_active_txids)) THEN
                             v_active_txids := array_append(v_active_txids, v_existing.efi_txid);
                         END IF;
                         v_pix_conflicts := array_append(v_pix_conflicts, v_number);
+                    ELSIF v_existing.expires_at IS NOT NULL AND v_existing.expires_at <= NOW() THEN
+                        -- PIX vencido no relógio: exige verificação/cancelamento na Efí pelo servidor antes de liberar
+                        IF NOT (v_existing.efi_txid = ANY(v_expired_txids)) THEN
+                            v_expired_txids := array_append(v_expired_txids, v_existing.efi_txid);
+                        END IF;
+                        v_expired_pix_numbers := array_append(v_expired_pix_numbers, v_number);
                     ELSE
                         -- PIX ativo de outro comprador/sessão
                         v_blocked := array_append(v_blocked, v_number);
                     END IF;
-                ELSE
-                    -- Seleção temporária sem PIX: só permite se for da própria sessão/comprador
-                    IF COALESCE(NULLIF(v_existing.session_id, ''), v_existing.buyer_name)
-                       IS DISTINCT FROM COALESCE(NULLIF(v_clean_session, ''), v_clean_buyer)
-                       AND v_existing.buyer_name IS DISTINCT FROM v_clean_buyer THEN
+
+                ELSIF v_existing.expires_at IS NULL OR v_existing.expires_at > NOW() THEN
+                    -- Seleção temporária (ou reserva manual pendente): só a própria sessão dona pode assumir
+                    IF v_existing.session_id IS NULL OR v_existing.session_id IS DISTINCT FROM v_clean_session THEN
                         v_blocked := array_append(v_blocked, v_number);
                     END IF;
                 END IF;
@@ -393,6 +483,16 @@ BEGIN
             'code', 'NUMBERS_TAKEN',
             'message', 'Um ou mais números selecionados não estão disponíveis.',
             'numbers', v_blocked
+        );
+    END IF;
+
+    IF array_length(v_expired_txids, 1) > 0 THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'EXPIRED_PIX_NEEDS_CHECK',
+            'message', 'Verificando encerramento de cobrança PIX anterior.',
+            'expired_txids', v_expired_txids,
+            'numbers', v_expired_pix_numbers
         );
     END IF;
 
@@ -432,7 +532,7 @@ BEGIN
         );
     END IF;
 
-    -- Fase 2: Reservar todos atomicamente (sem apagar nenhum efi_txid ativo)
+    -- Fase 2: Reservar todos atomicamente (jamais sobrescreve pago nem pending com efi_txid)
     v_expires_at := NOW() + (v_timeout || ' seconds')::interval;
 
     FOREACH v_number IN ARRAY v_sorted_numbers LOOP
@@ -440,7 +540,7 @@ BEGIN
             raffle_id, number, session_id, buyer_name, buyer_phone, buyer_email,
             status, efi_txid, expires_at, created_at, updated_at
         ) VALUES (
-            p_raffle_id, v_number, NULLIF(v_clean_session, ''), v_clean_buyer,
+            p_raffle_id, v_number, v_clean_session, v_clean_buyer,
             COALESCE(p_buyer_phone, ''), COALESCE(p_buyer_email, ''),
             'pending', NULL, v_expires_at, NOW(), NOW()
         )
@@ -453,8 +553,21 @@ BEGIN
             efi_txid    = NULL,
             expires_at  = EXCLUDED.expires_at,
             updated_at  = NOW()
-        WHERE reservations.status <> 'paid';
+        WHERE reservations.status <> 'paid'
+          AND NOT (reservations.status = 'pending' AND reservations.efi_txid IS NOT NULL);
     END LOOP;
+
+    SELECT COUNT(*) INTO v_locked_cnt
+    FROM reservations
+    WHERE raffle_id  = p_raffle_id
+      AND number     = ANY(v_sorted_numbers)
+      AND status     = 'pending'
+      AND efi_txid   IS NULL
+      AND session_id = v_clean_session;
+
+    IF v_locked_cnt <> array_length(v_sorted_numbers, 1) THEN
+        RAISE EXCEPTION 'Falha de integridade ao travar números (% de % travados).', v_locked_cnt, array_length(v_sorted_numbers, 1);
+    END IF;
 
     RETURN jsonb_build_object(
         'success', true,
@@ -498,7 +611,9 @@ SET search_path = public
 AS $$
 DECLARE
     v_sorted_numbers text[];
+    v_lock_key       bigint;
     v_expected_count integer := 0;
+    v_raffle_status  text;
     v_number         text;
     v_existing       reservations%ROWTYPE;
     v_bound_count    integer := 0;
@@ -513,11 +628,28 @@ BEGIN
     ) INTO v_sorted_numbers;
 
     v_expected_count := COALESCE(array_length(v_sorted_numbers, 1), 0);
-    IF v_expected_count = 0 THEN
-        RAISE EXCEPTION 'Lista de números vazia ao finalizar cobrança %.', p_txid;
+    IF v_expected_count = 0 OR v_clean_session = '' THEN
+        RAISE EXCEPTION 'Lista de números ou sessão inválida ao finalizar cobrança %.', p_txid;
     END IF;
 
-    -- Travar todas as linhas em ordem determinística e validar posse do lock
+    SELECT status INTO v_raffle_status
+    FROM raffles
+    WHERE id = p_raffle_id
+    FOR SHARE;
+
+    IF NOT FOUND OR v_raffle_status <> 'active' THEN
+        RAISE EXCEPTION 'Rifa % não está mais ativa ao finalizar cobrança %.', p_raffle_id, p_txid;
+    END IF;
+
+    FOR v_lock_key IN
+        SELECT DISTINCT hashtextextended(p_raffle_id::text || '|' || n, 0) AS lk
+        FROM unnest(v_sorted_numbers) AS n
+        ORDER BY lk
+    LOOP
+        PERFORM pg_advisory_xact_lock(v_lock_key);
+    END LOOP;
+
+    -- Travar todas as linhas em ordem determinística e validar posse exclusiva do lock
     FOREACH v_number IN ARRAY v_sorted_numbers LOOP
         SELECT * INTO v_existing
         FROM reservations
@@ -537,10 +669,8 @@ BEGIN
             RAISE EXCEPTION 'Número % já vinculado a outro txid (%) ao tentar vincular %.', v_number, v_existing.efi_txid, p_txid;
         END IF;
 
-        IF COALESCE(NULLIF(v_existing.session_id, ''), v_existing.buyer_name)
-           IS DISTINCT FROM COALESCE(NULLIF(v_clean_session, ''), v_clean_buyer)
-           AND v_existing.buyer_name IS DISTINCT FROM v_clean_buyer THEN
-            RAISE EXCEPTION 'Número % pertence a outro comprador ao vincular txid %.', v_number, p_txid;
+        IF v_existing.session_id IS NULL OR v_existing.session_id IS DISTINCT FROM v_clean_session THEN
+            RAISE EXCEPTION 'Número % pertence a outra sessão/comprador ao vincular txid %.', v_number, p_txid;
         END IF;
     END LOOP;
 
@@ -567,9 +697,10 @@ BEGIN
         buyer_email    = COALESCE(p_buyer_email, ''),
         expires_at     = p_expires_at,
         updated_at     = NOW()
-    WHERE raffle_id = p_raffle_id
-      AND number    = ANY(v_sorted_numbers)
-      AND status    = 'pending'
+    WHERE raffle_id  = p_raffle_id
+      AND number     = ANY(v_sorted_numbers)
+      AND status     = 'pending'
+      AND session_id = v_clean_session
       AND (efi_txid IS NULL OR efi_txid = p_txid);
 
     -- Verificação forte dentro da mesma transação
@@ -632,6 +763,7 @@ AS $$
 DECLARE
     v_transaction      efi_transactions%ROWTYPE;
     v_numbers          text[];
+    v_lock_key         bigint;
     v_expected_count   integer := 0;
     v_number           text;
     v_existing         reservations%ROWTYPE;
@@ -712,9 +844,17 @@ BEGIN
         );
     END IF;
 
-    -- Garantir cada número em ordem determinística (sem sobrescrever dono pago distinto)
+    -- Garantir cada número em ordem determinística (sem sobrescrever dono pago ou PIX distinto)
     IF v_numbers IS NOT NULL AND v_expected_count > 0 THEN
         v_price_per_number := COALESCE(v_transaction.amount, 0) / v_expected_count;
+
+        FOR v_lock_key IN
+            SELECT DISTINCT hashtextextended(v_transaction.raffle_id::text || '|' || n, 0) AS lk
+            FROM unnest(v_numbers) AS n
+            ORDER BY lk
+        LOOP
+            PERFORM pg_advisory_xact_lock(v_lock_key);
+        END LOOP;
 
         FOREACH v_number IN ARRAY v_numbers LOOP
             SELECT * INTO v_existing
@@ -768,6 +908,31 @@ BEGIN
                             'Pagamento recebido após número já pago por outro txid. Dono original preservado.'
                         );
                     END IF;
+                END IF;
+            ELSIF v_existing.status = 'pending'
+               AND v_existing.efi_txid IS NOT NULL
+               AND v_existing.efi_txid IS DISTINCT FROM p_txid THEN
+                v_conflicts := array_append(v_conflicts, v_number);
+
+                IF NOT EXISTS (
+                    SELECT 1 FROM payment_conflicts
+                    WHERE raffle_id        = v_transaction.raffle_id
+                      AND number           = v_number
+                      AND conflicting_txid = p_txid
+                ) THEN
+                    INSERT INTO payment_conflicts (
+                        raffle_id, number, conflicting_txid, existing_txid,
+                        existing_buyer_name, conflicting_buyer_name, amount, notes
+                    ) VALUES (
+                        v_transaction.raffle_id,
+                        v_number,
+                        p_txid,
+                        v_existing.efi_txid,
+                        v_existing.buyer_name,
+                        v_transaction.buyer_name,
+                        v_price_per_number,
+                        'Conflito: número estava travado por outro txid ativo.'
+                    );
                 END IF;
             ELSE
                 UPDATE reservations
@@ -832,7 +997,9 @@ BEGIN
 END;
 $$;
 
--- 11. CLEANUP SEGURO (NUNCA APAGA RESERVA COM TXID, NUNCA CANCELA TX CONCLUIDA)
+-- 11. CLEANUP SEGURO (EXPIRA APENAS SELEÇÕES TEMPORÁRIAS SEM TXID)
+--     Reservas com efi_txid NUNCA são liberadas pelo relógio do banco: somente o servidor
+--     chama release_verified_expired_pix() após consultar/cancelar na Efí.
 CREATE FUNCTION expire_old_reservations()
 RETURNS integer
 LANGUAGE plpgsql
@@ -840,10 +1007,8 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-    v_deleted_temp  integer := 0;
-    v_cancelled_pix integer := 0;
+    v_deleted_temp integer := 0;
 BEGIN
-    -- 1. Seleções temporárias sem PIX gerado: expiram imediatamente
     DELETE FROM reservations
     WHERE status = 'pending'
       AND efi_txid IS NULL
@@ -851,28 +1016,7 @@ BEGIN
       AND expires_at < NOW();
 
     GET DIAGNOSTICS v_deleted_temp = ROW_COUNT;
-
-    -- 2. Reservas com PIX gerado: nunca cancelar se efi_transactions já está CONCLUIDA;
-    --    aguardar 1 minuto de margem após expires_at (que já inclui buffer além do QR)
-    --    e marcar como 'cancelled' (preserva histórico para recuperação se necessário)
-    UPDATE reservations
-    SET
-        status     = 'cancelled',
-        updated_at = NOW()
-    WHERE status = 'pending'
-      AND efi_txid IS NOT NULL
-      AND expires_at IS NOT NULL
-      AND expires_at < NOW() - INTERVAL '1 minute'
-      AND NOT EXISTS (
-          SELECT 1
-          FROM efi_transactions et
-          WHERE et.txid   = reservations.efi_txid
-            AND et.status = 'CONCLUIDA'
-      );
-
-    GET DIAGNOSTICS v_cancelled_pix = ROW_COUNT;
-
-    RETURN v_deleted_temp + v_cancelled_pix;
+    RETURN v_deleted_temp;
 END;
 $$;
 
@@ -884,6 +1028,217 @@ SET search_path = public
 AS $$
 BEGIN
     RETURN expire_old_reservations();
+END;
+$$;
+
+-- 11b. LIBERAÇÃO EXCLUSIVA PELO SERVIDOR APÓS VERIFICAÇÃO/REMOÇÃO NA EFÍ
+CREATE FUNCTION release_verified_expired_pix(
+    p_txid   text,
+    p_delete boolean DEFAULT false
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_tx        efi_transactions%ROWTYPE;
+    v_count     integer := 0;
+    v_clean_tx  text := trim(COALESCE(p_txid, ''));
+BEGIN
+    IF v_clean_tx = '' THEN
+        RETURN jsonb_build_object('released', 0, 'reason', 'invalid_txid');
+    END IF;
+
+    SELECT * INTO v_tx
+    FROM efi_transactions
+    WHERE txid = v_clean_tx
+    FOR UPDATE;
+
+    IF FOUND AND v_tx.status = 'CONCLUIDA' THEN
+        RETURN jsonb_build_object('released', 0, 'reason', 'already_concluida');
+    END IF;
+
+    PERFORM 1
+    FROM reservations
+    WHERE efi_txid = v_clean_tx
+    ORDER BY number
+    FOR UPDATE;
+
+    PERFORM set_config('app.allow_verified_pix_release', 'true', true);
+
+    IF p_delete THEN
+        DELETE FROM reservations
+        WHERE efi_txid = v_clean_tx
+          AND status   = 'pending';
+    ELSE
+        UPDATE reservations
+        SET
+            status     = 'cancelled',
+            updated_at = NOW()
+        WHERE efi_txid = v_clean_tx
+          AND status   = 'pending';
+    END IF;
+
+    GET DIAGNOSTICS v_count = ROW_COUNT;
+    RETURN jsonb_build_object('released', v_count, 'txid', v_clean_tx);
+END;
+$$;
+
+-- 11c. RESERVA MANUAL ATÔMICA PELO ADMIN (COM LOCK CONTRA CONCORRÊNCIA ONLINE)
+CREATE FUNCTION create_manual_reservation_atomic(
+    p_raffle_id      uuid,
+    p_buyer_name     text,
+    p_buyer_phone    text,
+    p_buyer_email    text,
+    p_numbers        text[],
+    p_status         text DEFAULT 'paid',
+    p_payment_amount numeric DEFAULT 0
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_sorted_numbers text[];
+    v_lock_key       bigint;
+    v_number         text;
+    v_existing       reservations%ROWTYPE;
+    v_taken          text[] := ARRAY[]::text[];
+    v_expires_at     timestamptz;
+    v_clean_buyer    text := trim(COALESCE(p_buyer_name, ''));
+    v_final_status   text := CASE WHEN p_status = 'pending' THEN 'pending' ELSE 'paid' END;
+BEGIN
+    IF v_clean_buyer = '' THEN
+        RETURN jsonb_build_object('success', false, 'code', 'INVALID_BUYER', 'message', 'Nome do comprador obrigatório.');
+    END IF;
+
+    SELECT ARRAY(
+        SELECT DISTINCT trim(n)
+        FROM unnest(p_numbers) AS n
+        WHERE trim(n) <> ''
+        ORDER BY 1
+    ) INTO v_sorted_numbers;
+
+    IF v_sorted_numbers IS NULL OR array_length(v_sorted_numbers, 1) IS NULL THEN
+        RETURN jsonb_build_object('success', false, 'code', 'INVALID_NUMBERS', 'message', 'Nenhum número válido informado.');
+    END IF;
+
+    PERFORM 1 FROM raffles WHERE id = p_raffle_id FOR SHARE;
+    IF NOT FOUND THEN
+        RETURN jsonb_build_object('success', false, 'code', 'RAFFLE_NOT_FOUND', 'message', 'Rifa não encontrada.');
+    END IF;
+
+    FOR v_lock_key IN
+        SELECT DISTINCT hashtextextended(p_raffle_id::text || '|' || n, 0) AS lk
+        FROM unnest(v_sorted_numbers) AS n
+        ORDER BY lk
+    LOOP
+        PERFORM pg_advisory_xact_lock(v_lock_key);
+    END LOOP;
+
+    FOREACH v_number IN ARRAY v_sorted_numbers LOOP
+        SELECT * INTO v_existing
+        FROM reservations
+        WHERE raffle_id = p_raffle_id
+          AND number    = v_number
+        FOR UPDATE;
+
+        IF FOUND THEN
+            IF v_existing.status = 'paid'
+               OR (
+                   v_existing.status = 'pending'
+                   AND (
+                       v_existing.efi_txid IS NOT NULL
+                       OR v_existing.expires_at IS NULL
+                       OR v_existing.expires_at > NOW()
+                   )
+               ) THEN
+                v_taken := array_append(v_taken, v_number);
+            END IF;
+        END IF;
+    END LOOP;
+
+    IF array_length(v_taken, 1) > 0 THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'NUMBERS_TAKEN',
+            'taken', v_taken,
+            'message', 'Os seguintes números já estão ocupados: ' || array_to_string(v_taken, ', ')
+        );
+    END IF;
+
+    v_expires_at := CASE WHEN v_final_status = 'pending' THEN NOW() + INTERVAL '24 hours' ELSE NULL END;
+
+    FOREACH v_number IN ARRAY v_sorted_numbers LOOP
+        INSERT INTO reservations (
+            raffle_id, number, session_id, buyer_name, buyer_phone, buyer_email,
+            status, payment_method, payment_amount, efi_txid, expires_at,
+            created_at, updated_at
+        ) VALUES (
+            p_raffle_id, v_number, NULL, v_clean_buyer,
+            COALESCE(p_buyer_phone, ''), NULLIF(trim(COALESCE(p_buyer_email, '')), ''),
+            v_final_status, 'manual', COALESCE(p_payment_amount, 0), NULL, v_expires_at,
+            NOW(), NOW()
+        )
+        ON CONFLICT (raffle_id, number) DO UPDATE SET
+            session_id     = NULL,
+            buyer_name     = EXCLUDED.buyer_name,
+            buyer_phone    = EXCLUDED.buyer_phone,
+            buyer_email    = EXCLUDED.buyer_email,
+            status         = EXCLUDED.status,
+            payment_method = 'manual',
+            payment_amount = EXCLUDED.payment_amount,
+            efi_txid       = NULL,
+            expires_at     = EXCLUDED.expires_at,
+            updated_at     = NOW()
+        WHERE reservations.status <> 'paid'
+          AND NOT (reservations.status = 'pending' AND reservations.efi_txid IS NOT NULL);
+    END LOOP;
+
+    RETURN jsonb_build_object('success', true, 'numbers', v_sorted_numbers);
+END;
+$$;
+
+-- 11d. EXCLUSÃO / RESET COMPLETO DE SORTEIO PELO ADMIN (SERVICE_ROLE ONLY)
+CREATE FUNCTION admin_reset_raffle(p_raffle_id uuid)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_deleted integer := 0;
+BEGIN
+    PERFORM set_config('app.allow_paid_delete', 'true', true);
+    PERFORM set_config('app.allow_verified_pix_release', 'true', true);
+
+    DELETE FROM payment_conflicts WHERE raffle_id = p_raffle_id;
+    DELETE FROM efi_transactions  WHERE raffle_id = p_raffle_id;
+    DELETE FROM reservations      WHERE raffle_id = p_raffle_id;
+
+    GET DIAGNOSTICS v_deleted = ROW_COUNT;
+    RETURN v_deleted;
+END;
+$$;
+
+CREATE FUNCTION admin_delete_raffle(p_raffle_id uuid)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+    PERFORM set_config('app.allow_paid_delete', 'true', true);
+    PERFORM set_config('app.allow_verified_pix_release', 'true', true);
+
+    DELETE FROM payment_conflicts WHERE raffle_id = p_raffle_id;
+    DELETE FROM efi_transactions  WHERE raffle_id = p_raffle_id;
+    DELETE FROM reservations      WHERE raffle_id = p_raffle_id;
+    DELETE FROM raffles           WHERE id        = p_raffle_id;
+
+    RETURN FOUND;
 END;
 $$;
 
@@ -981,6 +1336,18 @@ GRANT EXECUTE ON FUNCTION release_pix_lock(uuid, text[], text) TO service_role;
 
 REVOKE ALL ON FUNCTION confirm_efi_payment(text, timestamptz) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION confirm_efi_payment(text, timestamptz) TO service_role;
+
+REVOKE ALL ON FUNCTION release_verified_expired_pix(text, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION release_verified_expired_pix(text, boolean) TO service_role;
+
+REVOKE ALL ON FUNCTION create_manual_reservation_atomic(uuid, text, text, text, text[], text, numeric) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION create_manual_reservation_atomic(uuid, text, text, text, text[], text, numeric) TO service_role;
+
+REVOKE ALL ON FUNCTION admin_reset_raffle(uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION admin_reset_raffle(uuid) TO service_role;
+
+REVOKE ALL ON FUNCTION admin_delete_raffle(uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION admin_delete_raffle(uuid) TO service_role;
 
 -- Funções administrativas legadas (caso existam, independente da assinatura): tirar de anon/public
 DO $$

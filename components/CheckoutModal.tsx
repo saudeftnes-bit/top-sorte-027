@@ -4,6 +4,7 @@ import { WhatsAppIcon } from '../App';
 import { useReservationTimer } from '../hooks/useReservationTimer';
 import { useEfiPayment } from '../hooks/useEfiPayment';
 import { getOrCreateSessionId, cleanupSessionSelections } from '../lib/selection-manager';
+import { cleanupExpiredReservations } from '../lib/cleanup';
 import ConfirmModal from './ConfirmModal';
 import PaymentReceipt from './PaymentReceipt';
 
@@ -23,9 +24,11 @@ interface CheckoutModalProps {
   onPixGenerated?: () => void;
   /** Chamado quando o QR Code PIX expira sem pagamento. Reseta o timer no App. */
   onPixExpired?: () => void;
+  /** Chamado quando números selecionados são bloqueados por outro comprador no checkout. */
+  onNumbersBlocked?: (blockedNumbers?: string[]) => void;
 }
 
-const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPrice, raffleId, raffle, onClose, onConfirmPurchase, onSetPending, onBuyMore, reservations, onPixGenerated, onPixExpired }) => {
+const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPrice, raffleId, raffle, onClose, onConfirmPurchase, onSetPending, onBuyMore, reservations, onPixGenerated, onPixExpired, onNumbersBlocked }) => {
   const [step, setStep] = useState<'info' | 'payment'>('info');
 
   // Feature 1: Pre-fill from localStorage (phone-based identification)
@@ -149,11 +152,27 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPri
 
   // Handle expiration
   useEffect(() => {
-    if (timer.isExpired && step === 'payment' && !isPaid && !efiStatus?.isConflict) {
+    if (timer.isExpired && step === 'payment' && !isPaid && !efiStatus?.isConflict && !showModal) {
+      let cancelled = false;
       const handleExpiration = async () => {
-        if (raffleId) {
+        // Checagem final na Efí antes de encerrar (cobre pagamento no último segundo)
+        if (efiTxid) {
+          try {
+            const stRes = await fetch(`/api/efi-status?txid=${encodeURIComponent(efiTxid)}`);
+            const stData = await stRes.json().catch(() => null);
+            if (!cancelled && stData?.status === 'CONCLUIDA' && stData?.success !== false && !stData?.conflict) {
+              handleSuccess();
+              return;
+            }
+          } catch {
+            // Segue para limpeza segura no servidor
+          }
+          await cleanupExpiredReservations(efiTxid);
+        } else if (raffleId) {
           await cleanupSessionSelections(raffleId, sessionId.current);
         }
+
+        if (cancelled) return;
         // Notificar App.tsx que o PIX expirou (reseta hasActivePix)
         onPixExpired?.();
         setModalConfig({
@@ -171,8 +190,11 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPri
         setShowModal(true);
       };
       handleExpiration();
+      return () => {
+        cancelled = true;
+      };
     }
-  }, [timer.isExpired, step, onClose, raffleId]);
+  }, [timer.isExpired, step, isPaid, efiStatus?.isConflict, showModal, efiTxid, onClose, raffleId]);
 
   const handleCopy = () => {
     if (pixCopiaCola) {
@@ -237,6 +259,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPri
         }
         // Tratar erro 409: números já tomados por outro comprador ou PIX ativo existente
         if (response.status === 409 || errorData?.code === 'NUMBERS_TAKEN' || errorData?.code === 'ACTIVE_PIX_EXISTS') {
+          onNumbersBlocked?.(Array.isArray(errorData?.blockedNumbers) ? errorData.blockedNumbers : undefined);
           throw new Error(`⚠️ ${errorData?.error || 'Números indisponíveis'}. Por favor, volte e selecione outros números.`);
         }
         const detailMsg = errorData?.message || errorData?.details || '';
@@ -252,11 +275,15 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ selectedNumbers, totalPri
 
       console.log('✅ [Checkout] Cobrança criada:', data.txid);
 
+      const safeExpiresAt = typeof data.expiresInSeconds === 'number' && data.expiresInSeconds > 0
+        ? new Date(Date.now() + data.expiresInSeconds * 1000 + 2000).toISOString()
+        : data.expiresAt;
+
       // Salvar dados do PIX
       setEfiTxid(data.txid);
       setQrCode(data.qrCode);
       setPixCopiaCola(data.pixCopiaCola);
-      setExpiresAt(data.expiresAt);
+      setExpiresAt(safeExpiresAt);
       setFinalPrice(totalPrice);
 
       // Notificar App.tsx que o PIX foi gerado (pausa o timer de seleção)

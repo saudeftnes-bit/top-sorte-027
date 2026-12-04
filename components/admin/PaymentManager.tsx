@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import ConfirmModal from '../ConfirmModal';
-import { getReservationsByRaffle, updateReservationStatus, getRaffleById, deleteReservations, reconcileRaffleEfiPayments, getPaymentConflicts } from '../../lib/supabase-admin';
+import { getReservationsByRaffle, updateReservationStatus, getRaffleById, deleteReservations, getPaymentConflicts } from '../../lib/supabase-admin';
 import { subscribeToReservations } from '../../lib/supabase-admin';
 import type { Reservation, Raffle } from '../../types/database';
 
@@ -29,7 +29,6 @@ const PaymentManager: React.FC<PaymentManagerProps> = ({ raffleId, raffle: initi
     const [successMessage, setSuccessMessage] = useState('');
     const [showErrorModal, setShowErrorModal] = useState(false);
     const [errorMessage, setErrorMessage] = useState('');
-    const [isReconciling, setIsReconciling] = useState(false);
     const [conflicts, setConflicts] = useState<any[]>([]);
 
     useEffect(() => {
@@ -56,25 +55,6 @@ const PaymentManager: React.FC<PaymentManagerProps> = ({ raffleId, raffle: initi
         if (raffleData) setActiveRaffle(raffleData);
         setConflicts((conflictsData || []).filter((c: any) => !c.resolved));
         setIsLoading(false);
-    };
-
-    const handleReconcileEfi = async () => {
-        setIsReconciling(true);
-        const result = await reconcileRaffleEfiPayments(raffleId);
-        setIsReconciling(false);
-
-        if (!result.ok) {
-            setErrorMessage(result.error || 'Erro ao reconciliar pagamentos na Efí.');
-            setShowErrorModal(true);
-            return;
-        }
-
-        await loadData();
-        onDataChanged?.();
-        setSuccessMessage(
-            `Reconciliação com a Efí concluída!\n\n✅ Confirmados agora: ${result.confirmedCount || 0}\n🔧 Recuperados: ${result.recoveredCount || 0}\n🚨 Conflitos detectados: ${result.conflictsCount || 0}`
-        );
-        setShowSuccessModal(true);
     };
 
     const handleConfirmPayment = async (ids: string[]) => {
@@ -283,14 +263,6 @@ const PaymentManager: React.FC<PaymentManagerProps> = ({ raffleId, raffle: initi
                     </p>
                 </div>
                 <div className="flex items-center gap-2 flex-wrap">
-                    <button
-                        onClick={handleReconcileEfi}
-                        disabled={isReconciling}
-                        className="bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white px-4 py-2.5 rounded-xl font-bold transition-colors text-sm shadow-sm flex items-center gap-1.5"
-                    >
-                        <span>{isReconciling ? '⏳' : '🔄'}</span>
-                        <span>{isReconciling ? 'Consultando Efí...' : 'Reconciliar PIX Efí'}</span>
-                    </button>
                     <button
                         onClick={onBack}
                         className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-5 py-2.5 rounded-xl font-bold transition-colors text-sm shadow-sm"
@@ -510,13 +482,22 @@ const PaymentManager: React.FC<PaymentManagerProps> = ({ raffleId, raffle: initi
                                             ✅ Confirmar Tudo
                                         </button>
                                     )}
-                                    <button
-                                        onClick={() => handleDeleteReservation(group.ids, group.numbers, group.buyer_name)}
-                                        className="bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 px-5 py-2.5 rounded-xl font-bold text-xs transition-all active:scale-95 flex items-center justify-center gap-1.5 shadow-sm"
-                                        title="Excluir reserva permanentemente e liberar as cotas na grade"
-                                    >
-                                        🗑️ Excluir / Liberar Cotas
-                                    </button>
+                                    {group.status !== 'paid' ? (
+                                        <button
+                                            onClick={() => handleDeleteReservation(group.ids, group.numbers, group.buyer_name)}
+                                            className="bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 px-5 py-2.5 rounded-xl font-bold text-xs transition-all active:scale-95 flex items-center justify-center gap-1.5 shadow-sm"
+                                            title="Excluir reserva pendente e liberar as cotas na grade"
+                                        >
+                                            🗑️ Excluir / Liberar Cotas
+                                        </button>
+                                    ) : (
+                                        <span
+                                            className="bg-emerald-50 text-emerald-700 border border-emerald-200 px-4 py-2 rounded-xl font-black text-xs text-center"
+                                            title="Cotas pagas não podem ser liberadas"
+                                        >
+                                            🔒 Cota Paga Protegida
+                                        </span>
+                                    )}
                                 </div>
                             </div>
                         </div>

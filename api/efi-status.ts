@@ -60,6 +60,24 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                     error: result.errorMessage || 'Pagamento identificado, finalizando registro na grade. Aguarde...',
                 });
             }
+        } else if (
+            chargeStatus.status === 'REMOVIDA_PELO_USUARIO_RECEBEDOR' ||
+            chargeStatus.status === 'REMOVIDA_PELO_PSP'
+        ) {
+            const supabase = getSupabaseServerClient(true);
+            await supabase
+                .from('efi_transactions')
+                .update({
+                    status: chargeStatus.status,
+                    updated_at: new Date().toISOString(),
+                })
+                .eq('txid', txid)
+                .neq('status', 'CONCLUIDA');
+
+            await supabase.rpc('release_verified_expired_pix', {
+                p_txid: txid,
+                p_delete: false,
+            });
         }
 
         return res.status(200).json({

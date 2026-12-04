@@ -3,13 +3,36 @@ import {
     VercelResponse,
     setCorsHeaders,
     getSupabaseServerClient,
+    getEfiClient,
     verifyAdminAuth,
+    cancelEfiChargeSafely,
+    confirmPaymentAtomic,
+    verifyAndReleasePixTxid,
 } from './_lib/efi-core.js';
+
+/**
+ * Cancela cobranças ATIVA de uma rifa na Efí antes de resetar ou excluir a rifa inteira.
+ */
+async function cancelActiveRaffleCharges(supabase: ReturnType<typeof getSupabaseServerClient>, raffleId: string) {
+    const { data: activeTxs } = await supabase
+        .from('efi_transactions')
+        .select('txid')
+        .eq('raffle_id', raffleId)
+        .eq('status', 'ATIVA');
+
+    if (!activeTxs || activeTxs.length === 0) return;
+    const efipay = getEfiClient();
+    for (const tx of activeTxs) {
+        if (tx.txid) {
+            await cancelEfiChargeSafely(efipay, tx.txid, 1);
+        }
+    }
+}
 
 /**
  * POST /api/admin-actions
  * Gateway autenticado (HMAC token de /api/admin-login) para todas as operações de escrita do painel Admin.
- * Executa com SUPABASE_SERVICE_ROLE_KEY no servidor, permitindo manter RLS estrito no banco.
+ * Executa com SUPABASE_SERVICE_ROLE_KEY no servidor, mantendo RLS estrito no banco.
  */
 export default async function handler(req: VercelRequest, res: VercelResponse) {
     setCorsHeaders(res, 'POST,OPTIONS');
@@ -32,7 +55,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                     return res.status(400).json({ error: 'Dados do sorteio inválidos.' });
                 }
 
-                // 1. Código sequencial persistente
                 let nextCode = '0001';
                 const { data: setting } = await supabase
                     .from('system_settings')
@@ -64,7 +86,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                         updated_at: new Date().toISOString(),
                     });
 
-                // 2. Garantir no máximo uma rifa ativa
                 if (raffle.status === 'active') {
                     const { count } = await supabase
                         .from('raffles')
@@ -83,7 +104,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                     .single();
 
                 if (error) return res.status(500).json({ error: error.message });
-                // Histórico financeiro NÃO é mais destruído automaticamente por pruneOldRaffles!
                 return res.status(200).json({ success: true, data });
             }
 
@@ -105,13 +125,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 const { id } = payload || {};
                 if (!id) return res.status(400).json({ error: 'ID inválido.' });
 
-                let { error } = await supabase.from('raffles').delete().eq('id', id);
-                if (error && (error.code === '23503' || error.message?.includes('foreign key'))) {
-                    await supabase.from('efi_transactions').delete().eq('raffle_id', id);
-                    await supabase.from('reservations').delete().eq('raffle_id', id);
-                    const retry = await supabase.from('raffles').delete().eq('id', id);
-                    error = retry.error;
-                }
+                await cancelActiveRaffleCharges(supabase, id);
+
+                const { error } = await supabase.rpc('admin_delete_raffle', { p_raffle_id: id });
                 if (error) return res.status(500).json({ error: error.message });
                 return res.status(200).json({ success: true });
             }
@@ -120,30 +136,80 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 const { raffleId } = payload || {};
                 if (!raffleId) return res.status(400).json({ error: 'raffleId obrigatório.' });
 
-                const { data, error } = await supabase
-                    .from('reservations')
-                    .delete()
-                    .eq('raffle_id', raffleId)
-                    .select('id');
+                await cancelActiveRaffleCharges(supabase, raffleId);
 
+                const { data, error } = await supabase.rpc('admin_reset_raffle', { p_raffle_id: raffleId });
                 if (error) return res.status(500).json({ error: error.message });
-                return res.status(200).json({ success: true, deletedCount: data?.length || 0 });
+                return res.status(200).json({ success: true, deletedCount: Number(data ?? 0) });
             }
 
             case 'updateReservationStatus': {
                 const { id, status } = payload || {};
                 if (!id || !status) return res.status(400).json({ error: 'Parâmetros inválidos.' });
 
+                const { data: resData, error: fetchErr } = await supabase
+                    .from('reservations')
+                    .select('id, raffle_id, status, efi_txid, payment_amount')
+                    .eq('id', id)
+                    .maybeSingle();
+
+                if (fetchErr) return res.status(500).json({ error: fetchErr.message });
+                if (!resData) return res.status(404).json({ error: 'Reserva não encontrada.' });
+
+                if (resData.status === 'paid') {
+                    return res.status(409).json({
+                        error: 'Cotas já pagas são protegidas e não podem ter o status alterado.',
+                    });
+                }
+
+                // Cancelamento de reserva com PIX vinculado exige verificação/remoção na Efí
+                if (status === 'cancelled' && resData.efi_txid) {
+                    const efipay = getEfiClient();
+                    const relRes = await verifyAndReleasePixTxid(supabase, efipay, resData.efi_txid, {
+                        allowUnexpired: true,
+                    });
+                    if (relRes.outcome === 'paid') {
+                        return res.status(409).json({
+                            error: 'Este PIX já havia sido pago na Efí e foi confirmado automaticamente na grade.',
+                        });
+                    }
+                    if (relRes.outcome !== 'released') {
+                        return res.status(502).json({
+                            error: relRes.error || 'Não foi possível cancelar a cobrança na Efí.',
+                        });
+                    }
+                    return res.status(200).json({ success: true });
+                }
+
                 const updates: any = { status, updated_at: new Date().toISOString() };
                 if (status === 'paid') {
-                    updates.expires_at = null;
-                    const { data: resData } = await supabase
-                        .from('reservations')
-                        .select('raffle_id, payment_amount')
-                        .eq('id', id)
-                        .maybeSingle();
+                    // Se tinha PIX pendente na Efí, checar antes se já pagou ou cancelar o QR na Efí
+                    if (resData.efi_txid) {
+                        const efipay = getEfiClient();
+                        const detail = await efipay.pixDetailCharge({ txid: resData.efi_txid });
+                        if (detail?.status === 'CONCLUIDA') {
+                            const confRes = await confirmPaymentAtomic(supabase, resData.efi_txid, detail.pix?.[0]?.horario || null);
+                            if (confRes.failed) return res.status(500).json({ error: confRes.errorMessage });
+                            return res.status(200).json({ success: true });
+                        }
+                        if (detail?.status === 'ATIVA') {
+                            await cancelEfiChargeSafely(efipay, resData.efi_txid);
+                            const recheck = await efipay.pixDetailCharge({ txid: resData.efi_txid });
+                            if (recheck?.status === 'CONCLUIDA') {
+                                const confRes = await confirmPaymentAtomic(supabase, resData.efi_txid, recheck.pix?.[0]?.horario || null);
+                                if (confRes.failed) return res.status(500).json({ error: confRes.errorMessage });
+                                return res.status(200).json({ success: true });
+                            }
+                            await supabase
+                                .from('efi_transactions')
+                                .update({ status: recheck?.status || 'REMOVIDA_PELO_USUARIO_RECEBEDOR', updated_at: new Date().toISOString() })
+                                .eq('txid', resData.efi_txid)
+                                .neq('status', 'CONCLUIDA');
+                        }
+                    }
 
-                    if (resData && !(Number(resData.payment_amount) > 0)) {
+                    updates.expires_at = null;
+                    if (!(Number(resData.payment_amount) > 0)) {
                         const { data: raffleData } = await supabase
                             .from('raffles')
                             .select('price_per_number')
@@ -165,6 +231,29 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 const { id, amount } = payload || {};
                 if (!id) return res.status(400).json({ error: 'ID obrigatório.' });
 
+                const { data: resData, error: fetchErr } = await supabase
+                    .from('reservations')
+                    .select('id, status, efi_txid')
+                    .eq('id', id)
+                    .maybeSingle();
+
+                if (fetchErr) return res.status(500).json({ error: fetchErr.message });
+                if (!resData) return res.status(404).json({ error: 'Reserva não encontrada.' });
+                if (resData.status === 'paid') return res.status(200).json({ success: true });
+
+                if (resData.efi_txid) {
+                    const efipay = getEfiClient();
+                    const detail = await efipay.pixDetailCharge({ txid: resData.efi_txid });
+                    if (detail?.status === 'CONCLUIDA') {
+                        const confRes = await confirmPaymentAtomic(supabase, resData.efi_txid, detail.pix?.[0]?.horario || null);
+                        if (confRes.failed) return res.status(500).json({ error: confRes.errorMessage });
+                        return res.status(200).json({ success: true });
+                    }
+                    if (detail?.status === 'ATIVA') {
+                        await cancelEfiChargeSafely(efipay, resData.efi_txid);
+                    }
+                }
+
                 const { error } = await supabase
                     .from('reservations')
                     .update({
@@ -183,6 +272,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 const { id, timeoutMinutes = 5 } = payload || {};
                 if (!id) return res.status(400).json({ error: 'ID obrigatório.' });
 
+                const { data: resData, error: fetchErr } = await supabase
+                    .from('reservations')
+                    .select('id, status, efi_txid')
+                    .eq('id', id)
+                    .maybeSingle();
+
+                if (fetchErr) return res.status(500).json({ error: fetchErr.message });
+                if (!resData) return res.status(404).json({ error: 'Reserva não encontrada.' });
+                if (resData.status === 'paid' || resData.efi_txid) {
+                    return res.status(409).json({ error: 'Reservas pagas ou com PIX vinculado não podem ser reativadas manualmente.' });
+                }
+
                 const newExpiresAt = new Date(Date.now() + Number(timeoutMinutes) * 60 * 1000).toISOString();
                 const { error } = await supabase
                     .from('reservations')
@@ -191,7 +292,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                         expires_at: newExpiresAt,
                         updated_at: new Date().toISOString(),
                     })
-                    .eq('id', id);
+                    .eq('id', id)
+                    .neq('status', 'paid');
 
                 if (error) return res.status(500).json({ error: error.message });
                 return res.status(200).json({ success: true });
@@ -203,14 +305,70 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                     return res.status(200).json({ success: true, deletedCount: 0 });
                 }
 
-                const { data, error } = await supabase
+                const { data: targetRows, error: fetchErr } = await supabase
                     .from('reservations')
-                    .delete()
-                    .in('id', ids)
-                    .select('id');
+                    .select('id, number, status, efi_txid')
+                    .in('id', ids);
 
-                if (error) return res.status(500).json({ error: error.message });
-                return res.status(200).json({ success: true, deletedCount: data?.length || 0 });
+                if (fetchErr) return res.status(500).json({ error: fetchErr.message });
+
+                const paidRows = (targetRows || []).filter((r: any) => r.status === 'paid');
+                if (paidRows.length > 0) {
+                    const paidNums = paidRows.map((r: any) => r.number).join(', ');
+                    return res.status(409).json({
+                        error: `Números já pagos não podem ser excluídos ou liberados: ${paidNums}`,
+                    });
+                }
+
+                // Se houver reservas pending com efi_txid, verificar/cancelar na Efí antes de excluir
+                const txidsToVerify = Array.from(
+                    new Set(
+                        (targetRows || [])
+                            .filter((r: any) => r.status === 'pending' && r.efi_txid)
+                            .map((r: any) => String(r.efi_txid))
+                    )
+                );
+
+                let deletedCount = 0;
+                if (txidsToVerify.length > 0) {
+                    const efipay = getEfiClient();
+                    for (const txid of txidsToVerify) {
+                        const relRes = await verifyAndReleasePixTxid(supabase, efipay, txid, {
+                            allowUnexpired: true,
+                            deleteRow: true,
+                        });
+                        if (relRes.outcome === 'paid') {
+                            return res.status(409).json({
+                                error: 'Um ou mais números já haviam sido pagos na Efí e foram confirmados na grade.',
+                            });
+                        }
+                        if (relRes.outcome !== 'released') {
+                            return res.status(502).json({
+                                error: relRes.error || 'Falha ao cancelar cobrança PIX na Efí antes da exclusão.',
+                            });
+                        }
+                        deletedCount += relRes.releasedCount || 0;
+                    }
+                }
+
+                // Excluir eventuais reservas sem PIX ou já canceladas
+                const remainingIds = (targetRows || [])
+                    .filter((r: any) => !(r.status === 'pending' && r.efi_txid))
+                    .map((r: any) => r.id);
+
+                if (remainingIds.length > 0) {
+                    const { data, error } = await supabase
+                        .from('reservations')
+                        .delete()
+                        .in('id', remainingIds)
+                        .neq('status', 'paid')
+                        .select('id');
+
+                    if (error) return res.status(500).json({ error: error.message });
+                    deletedCount += data?.length || 0;
+                }
+
+                return res.status(200).json({ success: true, deletedCount });
             }
 
             case 'createManualReservation': {
@@ -219,44 +377,24 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                     return res.status(400).json({ error: 'Dados da reserva manual inválidos.' });
                 }
 
-                const { data: existing, error: checkErr } = await supabase
-                    .from('reservations')
-                    .select('number')
-                    .eq('raffle_id', raffleId)
-                    .in('number', numbers)
-                    .neq('status', 'cancelled');
+                const { data: manualRes, error: rpcErr } = await supabase.rpc('create_manual_reservation_atomic', {
+                    p_raffle_id: raffleId,
+                    p_buyer_name: buyerName,
+                    p_buyer_phone: buyerPhone || '',
+                    p_buyer_email: buyerEmail || '',
+                    p_numbers: numbers.map((n: any) => String(n).trim()),
+                    p_status: status === 'pending' ? 'pending' : 'paid',
+                    p_payment_amount: Number(paymentAmount) || 0,
+                });
 
-                if (checkErr) return res.status(500).json({ error: checkErr.message });
-                if (existing && existing.length > 0) {
-                    const taken = existing.map((r: any) => r.number).join(', ');
+                if (rpcErr) return res.status(500).json({ error: rpcErr.message });
+                if (!manualRes?.success) {
                     return res.status(409).json({
                         success: false,
-                        error: `Os seguintes números já estão ocupados: ${taken}`,
+                        error: manualRes?.message || 'Os números selecionados já estão ocupados.',
                     });
                 }
 
-                const expiresAt = status === 'pending'
-                    ? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
-                    : null;
-
-                const rows = numbers.map((num: string) => ({
-                    raffle_id: raffleId,
-                    number: String(num).trim(),
-                    buyer_name: buyerName,
-                    buyer_phone: buyerPhone || '',
-                    buyer_email: buyerEmail || null,
-                    status,
-                    payment_method: 'manual',
-                    payment_amount: paymentAmount,
-                    expires_at: expiresAt,
-                    updated_at: new Date().toISOString(),
-                }));
-
-                const { error: upsertErr } = await supabase
-                    .from('reservations')
-                    .upsert(rows, { onConflict: 'raffle_id, number' });
-
-                if (upsertErr) return res.status(500).json({ error: upsertErr.message });
                 return res.status(200).json({ success: true, message: 'Reserva manual criada com sucesso!' });
             }
 

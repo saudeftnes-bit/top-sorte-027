@@ -111,10 +111,12 @@ const UsersList: React.FC<UsersListProps> = ({ raffleId, onBack, onDataChanged }
     };
 
     const handleBatchDeleteBuyer = (buyer: BuyerData) => {
+        const deletable = buyer.reservations.filter(r => r.status !== 'paid');
+        if (deletable.length === 0) return;
         setPendingBatchDelete({
-            ids: buyer.reservations.map(r => r.id),
+            ids: deletable.map(r => r.id),
             buyerName: buyer.name,
-            numbers: buyer.numbers
+            numbers: deletable.map(r => r.number)
         });
         setShowBatchDeleteModal(true);
     };
@@ -357,13 +359,15 @@ const UsersList: React.FC<UsersListProps> = ({ raffleId, onBack, onDataChanged }
                                             <div className="flex items-center justify-between mb-3">
                                                 <h4 className="text-xs font-black text-slate-400 uppercase tracking-widest">Detalhamento por Número</h4>
                                                 <div className="flex items-center gap-2">
-                                                    <button
-                                                        onClick={() => handleBatchDeleteBuyer(buyer)}
-                                                        className="text-xs font-bold text-red-600 hover:text-red-700 bg-red-50 hover:bg-red-100 px-3 py-1.5 rounded-lg border border-red-200 transition-colors flex items-center gap-1 shadow-sm"
-                                                        title="Excluir todas as cotas deste comprador e liberá-las na grade"
-                                                    >
-                                                        🗑️ Liberar Todos os Números
-                                                    </button>
+                                                    {buyer.reservations.some(r => r.status !== 'paid') && (
+                                                        <button
+                                                            onClick={() => handleBatchDeleteBuyer(buyer)}
+                                                            className="text-xs font-bold text-red-600 hover:text-red-700 bg-red-50 hover:bg-red-100 px-3 py-1.5 rounded-lg border border-red-200 transition-colors flex items-center gap-1 shadow-sm"
+                                                            title="Excluir apenas cotas pendentes/canceladas deste comprador"
+                                                        >
+                                                            🗑️ Liberar Pendentes
+                                                        </button>
+                                                    )}
                                                     <button
                                                         onClick={() => setExpandedBuyer(expandedBuyer === key ? null : key)}
                                                         className="text-xs font-bold text-purple-600 hover:text-purple-700 underline"
@@ -423,16 +427,25 @@ const UsersList: React.FC<UsersListProps> = ({ raffleId, onBack, onDataChanged }
                                                                         🎟️
                                                                     </button>
                                                                 )}
-                                                                <button
-                                                                    onClick={() => {
-                                                                        setPendingAction({ id: res.id, type: 'delete', number: res.number });
-                                                                        setShowDeleteModal(true);
-                                                                    }}
-                                                                    className="bg-slate-200 hover:bg-red-100 hover:text-red-600 text-slate-500 p-2 rounded-lg"
-                                                                    title="Excluir Permanentemente"
-                                                                >
-                                                                    🗑️
-                                                                </button>
+                                                                {res.status !== 'paid' ? (
+                                                                    <button
+                                                                        onClick={() => {
+                                                                            setPendingAction({ id: res.id, type: 'delete', number: res.number });
+                                                                            setShowDeleteModal(true);
+                                                                        }}
+                                                                        className="bg-slate-200 hover:bg-red-100 hover:text-red-600 text-slate-500 p-2 rounded-lg"
+                                                                        title="Excluir Permanentemente"
+                                                                    >
+                                                                        🗑️
+                                                                    </button>
+                                                                ) : (
+                                                                    <span
+                                                                        className="bg-emerald-50 text-emerald-700 border border-emerald-200 px-2.5 py-2 rounded-lg text-[10px] font-black uppercase"
+                                                                        title="Cota paga protegida contra exclusão"
+                                                                    >
+                                                                        🔒 Pago
+                                                                    </span>
+                                                                )}
                                                             </div>
                                                         </div>
                                                     ))}

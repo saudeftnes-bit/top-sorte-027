@@ -185,13 +185,13 @@ const App: React.FC = () => {
       try {
         const count = await cleanupExpiredReservations();
         if (count > 0) {
-          console.log(`🧹 [Cleanup] Limpeza periódica liberou ${count} número(s)`);
+          console.log(`🧹 [Cleanup] Limpeza periódica atualizou ${count} número(s)`);
           if (selectedRaffle) loadDataForActiveRaffle(selectedRaffle.id);
         }
       } catch (err) {
         console.warn('⚠️ [Cleanup] Erro na limpeza periódica:', err);
       }
-    }, 60000); // 1 minuto
+    }, 20000); // 20 segundos
 
     return () => clearInterval(interval);
   }, [view, selectedRaffle?.id]);
@@ -334,6 +334,7 @@ const App: React.FC = () => {
 
           const pending = activeOneReservations.filter(r => {
             if (r.status !== 'pending' || !officialGridNumbers.has(r.number)) return false;
+            if (r.efi_txid) return true;
             const expMs = r.expires_at ? new Date(r.expires_at).getTime() : 0;
             return !r.expires_at || expMs > nowMs;
           }).length;
@@ -422,8 +423,9 @@ const App: React.FC = () => {
           };
         } else if (res.status === 'pending') {
           const expiresAtMs = res.expires_at ? new Date(res.expires_at).getTime() : 0;
-          // Se o tempo de tolerância já expirou, NÃO bloqueia o número (fica verde/livre na hora!)
-          if (!res.expires_at || expiresAtMs > nowMs) {
+          // Reservas com PIX vinculado continuam bloqueadas até o servidor verificar/cancelar na Efí.
+          // Apenas seleções temporárias sem PIX somem imediatamente ao expirar.
+          if (res.efi_txid || !res.expires_at || expiresAtMs > nowMs) {
             reservationsMap[res.number] = {
               name: res.buyer_name,
               status: 'pending',
@@ -568,8 +570,11 @@ const App: React.FC = () => {
         setSelectedNumbers(prev => Array.from(new Set([...prev, num])));
       } else {
         console.warn(`🔒 Número ${num} não disponível: ${result.reason} — ${result.message}`);
-        // Mostrar mensagem para o usuário
         alert(result.message || 'Este número não está disponível no momento. Por favor, escolha outro.');
+        if (result.reason === 'pix_active') {
+          await cleanupExpiredReservations();
+        }
+        await loadDataForActiveRaffle(selectedRaffle.id);
       }
     }
   };
@@ -875,6 +880,17 @@ const App: React.FC = () => {
               // QR Code expirou sem pagamento → liberar números e resetar
               console.log('⏰ [App] PIX expirado — liberando números e resetando timer');
               setHasActivePix(false);
+              if (selectedRaffle) {
+                loadDataForActiveRaffle(selectedRaffle.id);
+              }
+            }}
+            onNumbersBlocked={(blocked) => {
+              if (blocked && blocked.length > 0) {
+                setSelectedNumbers(prev => prev.filter(n => !blocked.includes(n)));
+              }
+              if (selectedRaffle) {
+                loadDataForActiveRaffle(selectedRaffle.id);
+              }
             }}
           />
         )

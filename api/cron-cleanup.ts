@@ -3,7 +3,7 @@ import {
     VercelResponse,
     getSupabaseServerClient,
     getEfiClient,
-    reconcileEfiWithDatabase,
+    runAutomatedBackgroundSync,
 } from './_lib/efi-core.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
@@ -21,40 +21,31 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         const supabase = getSupabaseServerClient(true);
         const efipay = getEfiClient();
 
-        // 1. Reconciliar diretamente com a Efí (cobranças CONCLUIDA nas últimas 2h + reservas prestes a expirar)
-        const reconcile = await reconcileEfiWithDatabase(supabase, efipay, {
+        const summary = await runAutomatedBackgroundSync(supabase, efipay, {
             lookbackHours: 2,
-            checkExpiringReservations: true,
-            checkAllActiveInDb: false,
+            skipEfiListIfIdle: false,
         });
 
-        // 2. Expirar seleções sem PIX vencidas e cancelar PIX vencidos NÃO pagos
-        const { data: expiredData, error: expError } = await supabase.rpc('expire_old_reservations');
-
-        if (expError) {
-            console.error('❌ [Cron] Erro ao expirar reservas:', expError);
+        if (summary.errors.length > 0 && summary.errors.some(e => e.startsWith('expire_old_reservations:'))) {
             return res.status(500).json({
-                error: expError.message,
-                reconcile,
+                error: summary.errors.join('; '),
+                reconcile: summary,
             });
         }
-
-        const expiredCount = Array.isArray(expiredData)
-            ? Number(expiredData[0]?.expired_count ?? 0)
-            : Number(expiredData ?? 0);
 
         return res.status(200).json({
             success: true,
             timestamp: new Date().toISOString(),
             reconcile: {
-                checkedEfiConcluidas: reconcile.checkedEfiConcluidas,
-                checkedExpiringReservations: reconcile.checkedExpiringReservations,
-                confirmedCount: reconcile.confirmedCount,
-                recoveredCount: reconcile.recoveredCount,
-                conflictsCount: reconcile.conflictsCount,
-                errors: reconcile.errors,
+                checkedEfiConcluidas: summary.checkedEfiConcluidas,
+                checkedExpiredPix: summary.checkedExpiredPix,
+                confirmedCount: summary.confirmedCount,
+                releasedCount: summary.releasedCount,
+                recoveredCount: summary.recoveredCount,
+                conflictsCount: summary.conflictsCount,
+                errors: summary.errors,
             },
-            expiredCount,
+            expiredCount: summary.expiredTempCount + summary.releasedCount,
         });
     } catch (error: any) {
         console.error('❌ [Cron] Exceção:', error?.message || error);
